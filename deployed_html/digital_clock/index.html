@@ -1,0 +1,731 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>World Clock — Analog &amp; Digital</title>
+
+  <!-- Bootstrap 5 + Bootstrap Icons -->
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" />
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.min.css" rel="stylesheet" />
+
+  <style>
+    /* ---------- Theme ---------- */
+    :root{
+      --accent:   #38bdf8;
+      --accent-2: #a855f7;
+      --text:     #e2e8f0;
+    }
+
+    *{ box-sizing: border-box; }
+
+    html, body{ height: 100%; }
+
+    body{
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: "Segoe UI", system-ui, -apple-system, "Helvetica Neue", sans-serif;
+      color: var(--text);
+      background-color: #0b1220;
+      background-image:
+        radial-gradient(circle at 15% 12%, rgba(56,189,248,.25), transparent 45%),
+        radial-gradient(circle at 85% 85%, rgba(168,85,247,.25), transparent 45%),
+        linear-gradient(160deg, #0f172a 0%, #111c33 50%, #0b1220 100%);
+      background-attachment: fixed;
+    }
+
+    /* auto margin keeps things centered but never clips on overflow */
+    .clock-wrap{
+      width: 100%;
+      max-width: 1120px;
+      margin: auto;
+      padding: 34px 16px;
+    }
+
+    /* ---------- Card ---------- */
+    .clock-card{
+      width: min(100%, 440px);
+      padding: 26px 22px 22px;
+      text-align: center;
+      border-radius: 26px;
+      background: rgba(255,255,255,.06);
+      border: 1px solid rgba(255,255,255,.14);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      box-shadow:
+        0 30px 70px rgba(0,0,0,.55),
+        inset 0 1px 0 rgba(255,255,255,.12);
+    }
+
+    .clock-title{
+      margin: 0 0 18px;
+      font-size: .72rem;
+      font-weight: 600;
+      letter-spacing: .3em;
+      text-transform: uppercase;
+      color: rgba(226,232,240,.55);
+    }
+
+    /* ---------- Time-zone select (world card) ---------- */
+    .card-extra{ margin-bottom: 18px; }
+
+    .zone-select{
+      width: 100%;
+      padding: .62rem .9rem;
+      border-radius: 14px;
+      border: 1px solid rgba(255,255,255,.14);
+      background-color: rgba(255,255,255,.06);
+      color: var(--text);
+      font-size: .88rem;
+      font-weight: 500;
+      color-scheme: dark;
+      outline: none;
+      transition: border-color .2s ease, box-shadow .2s ease, background .2s ease;
+    }
+    .zone-select:hover{ background-color: rgba(255,255,255,.09); }
+    .zone-select:focus{
+      border-color: rgba(56,189,248,.6);
+      box-shadow: 0 0 0 .2rem rgba(56,189,248,.18);
+      color: #fff;
+    }
+    .zone-select option{
+      background: #0f172a;
+      color: #e2e8f0;
+      padding: 4px;
+    }
+
+    /* ---------- View toggle ---------- */
+    .view-toggle{
+      display: inline-flex;
+      gap: 6px;
+      padding: 5px;
+      margin-bottom: 22px;
+      border-radius: 999px;
+      background: rgba(255,255,255,.06);
+      border: 1px solid rgba(255,255,255,.10);
+    }
+
+    .view-btn{
+      border: 0;
+      border-radius: 999px;
+      padding: .42rem 1.05rem;
+      font-size: .85rem;
+      font-weight: 500;
+      color: rgba(226,232,240,.70);
+      background: transparent;
+      transition: background .25s ease, color .25s ease, box-shadow .25s ease;
+    }
+    .view-btn i{ font-size: .95rem; margin-right: .25rem; vertical-align: -1px; }
+
+    .view-btn:hover{ color: #fff; background: rgba(255,255,255,.08); }
+
+    .view-btn.active{
+      color: #06121f;
+      background: linear-gradient(135deg, var(--accent), #7dd3fc);
+      box-shadow: 0 6px 18px rgba(56,189,248,.38);
+    }
+
+    /* ---------- Shared view wrapper ---------- */
+    .clock-view{
+      min-height: 330px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+    }
+
+    /* ================= ANALOG ================= */
+    .clock-face{
+      position: relative;
+      width: 280px;
+      height: 280px;
+      margin: 0 auto;
+      border-radius: 50%;
+      background: radial-gradient(circle at 50% 35%, #1c2942 0%, #0d1526 70%, #0a111e 100%);
+      border: 6px solid rgba(255,255,255,.10);
+      box-shadow:
+        inset 0 0 45px rgba(0,0,0,.85),
+        0 0 0 1px rgba(56,189,248,.15),
+        0 0 45px rgba(56,189,248,.20);
+    }
+
+    .face-marks{
+      position: absolute;
+      inset: 0;
+      border-radius: 50%;
+      overflow: hidden;
+    }
+
+    /* tick marks */
+    .tick{
+      position: absolute;
+      left: 0;
+      top: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .tick::before{
+      content: "";
+      position: absolute;
+      top: 12px;
+      left: 50%;
+      width: 2px;
+      height: 7px;
+      margin-left: -1px;
+      border-radius: 2px;
+      background: rgba(255,255,255,.22);
+    }
+    .tick-major::before{
+      width: 3px;
+      height: 14px;
+      margin-left: -1.5px;
+      background: rgba(56,189,248,.85);
+      box-shadow: 0 0 8px rgba(56,189,248,.7);
+    }
+
+    /* numerals */
+    .numeral{
+      position: absolute;
+      left: 50%;
+      top: 50%;
+      z-index: 1;
+      font-size: 1.05rem;
+      font-weight: 600;
+      color: rgba(226,232,240,.92);
+      text-shadow: 0 0 14px rgba(56,189,248,.45);
+      pointer-events: none;
+    }
+
+    /* hands */
+    .hand{
+      position: absolute;
+      left: 50%;
+      bottom: 50%;
+      transform-origin: 50% 100%;
+      border-radius: 999px;
+      will-change: transform;
+    }
+
+    .hand-hour{
+      z-index: 3;
+      width: 8px;
+      height: 78px;
+      margin-left: -4px;
+      background: linear-gradient(180deg, #e2e8f0, #94a3b8);
+      box-shadow: 0 0 12px rgba(148,163,184,.55);
+    }
+
+    .hand-minute{
+      z-index: 4;
+      width: 5px;
+      height: 108px;
+      margin-left: -2.5px;
+      background: linear-gradient(180deg, #f8fafc, #cbd5e1);
+      box-shadow: 0 0 12px rgba(203,213,225,.5);
+    }
+
+    .hand-second{
+      z-index: 5;
+      width: 2px;
+      height: 122px;
+      margin-left: -1px;
+      background: linear-gradient(180deg, var(--accent), #0284c7);
+      box-shadow: 0 0 14px rgba(56,189,248,.95);
+    }
+    .hand-second::after{
+      content: "";
+      position: absolute;
+      left: 50%;
+      top: 100%;
+      width: 2px;
+      height: 24px;
+      margin-left: -1px;
+      border-radius: 2px;
+      background: linear-gradient(180deg, #38bdf8, rgba(56,189,248,0));
+    }
+
+    .clock-center{
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      z-index: 6;
+      width: 14px;
+      height: 14px;
+      margin: -7px 0 0 -7px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #f8fafc, #38bdf8 60%, #0369a1);
+      box-shadow: 0 0 16px rgba(56,189,248,.95);
+    }
+
+    /* small numeric time under the analog clock */
+    .small-time{
+      margin-top: 22px;
+      font-size: 1rem;
+      font-weight: 600;
+      letter-spacing: .12em;
+      color: rgba(226,232,240,.85);
+      font-variant-numeric: tabular-nums;
+    }
+    .small-time span{ color: var(--accent); }
+
+    /* ================= DIGITAL ================= */
+    .digital-time{
+      display: flex;
+      align-items: baseline;
+      justify-content: center;
+      font-family: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
+      font-size: clamp(2.6rem, 11vw, 3.6rem);
+      font-weight: 700;
+      letter-spacing: .03em;
+      line-height: 1.05;
+      color: #f1f5f9;
+      font-variant-numeric: tabular-nums;
+      text-shadow: 0 0 35px rgba(56,189,248,.35);
+    }
+    .digital-time .sec{
+      color: var(--accent);
+      text-shadow: 0 0 22px rgba(56,189,248,.85);
+    }
+    .colon{
+      animation: blink 1s steps(1, end) infinite;
+      margin: 0 .04em;
+      color: rgba(226,232,240,.55);
+    }
+    @keyframes blink{ 50% { opacity: .2; } }
+
+    .ampm{
+      margin-top: 10px;
+      font-size: .85rem;
+      font-weight: 700;
+      letter-spacing: .32em;
+      text-transform: uppercase;
+      color: var(--accent);
+      text-shadow: 0 0 18px rgba(56,189,248,.7);
+    }
+
+    /* ---------- Date footer ---------- */
+    .date-line{
+      margin-top: 20px;
+      padding-top: 16px;
+      border-top: 1px solid rgba(255,255,255,.10);
+      font-size: .95rem;
+      color: rgba(226,232,240,.88);
+    }
+    .date-line .weekday{
+      color: var(--accent);
+      font-weight: 700;
+    }
+    .date-line .tz{
+      margin-top: 4px;
+      font-size: .76rem;
+      letter-spacing: .06em;
+      color: rgba(226,232,240,.45);
+    }
+
+    /* ---------- Responsive ---------- */
+    @media (max-width: 400px){
+      .clock-face{ width: 240px; height: 240px; }
+      .clock-view{ min-height: 300px; }
+      .hand-hour{ height: 66px; }
+      .hand-minute{ height: 92px; }
+      .hand-second{ height: 104px; }
+    }
+  </style>
+</head>
+
+<body>
+  <main class="clock-wrap">
+    <div class="row g-4 justify-content-center m-0">
+
+      <!-- LOCAL CLOCK -->
+      <div class="col-12 col-md-6 d-flex justify-content-center align-items-start" id="localCol"></div>
+
+      <!-- WORLD CLOCK -->
+      <div class="col-12 col-md-6 d-flex justify-content-center align-items-start" id="worldCol"></div>
+
+    </div>
+  </main>
+
+  <script>
+    (function () {
+      "use strict";
+
+      /* =========================================================
+         Helpers
+         ========================================================= */
+      const WEEKDAYS = ["Sunday","Monday","Tuesday","Wednesday","Thursday","Friday","Saturday"];
+      const MONTHS   = ["January","February","March","April","May","June",
+                        "July","August","September","October","November","December"];
+
+      const pad = (n) => String(n).padStart(2, "0");
+
+      /* --- formatter caches (one per zone, created once) --- */
+      const zonePartsCache = new Map();
+      const offsetCache    = new Map();
+
+      function getZoneFormatter(tz) {
+        let f = zonePartsCache.get(tz);
+        if (!f) {
+          f = new Intl.DateTimeFormat("en-US", {
+            timeZone: tz,
+            hourCycle: "h23",
+            weekday: "long",
+            year: "numeric",
+            month: "long",
+            day: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit"
+          });
+          zonePartsCache.set(tz, f);
+        }
+        return f;
+      }
+
+      function getZonedParts(tz, date) {
+        const out = {};
+        getZoneFormatter(tz).formatToParts(date).forEach(function (p) {
+          if (p.type !== "literal") out[p.type] = p.value;
+        });
+        return out;
+      }
+
+      /* UTC offset (in minutes) for a given IANA zone at a given instant */
+      function getOffsetMinutes(tz, date) {
+        let f = offsetCache.get(tz);
+        if (!f) {
+          f = new Intl.DateTimeFormat("en-US", {
+            timeZone: tz,
+            hourCycle: "h23",
+            year: "numeric",
+            month: "2-digit",
+            day: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit"
+          });
+          offsetCache.set(tz, f);
+        }
+        const p = {};
+        f.formatToParts(date).forEach(function (x) {
+          if (x.type !== "literal") p[x.type] = x.value;
+        });
+        const asUTC = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
+        return Math.round((asUTC - date.getTime()) / 60000);
+      }
+
+      function formatOffset(minutes) {
+        const sign = minutes >= 0 ? "+" : "-";
+        const a = Math.abs(minutes);
+        return "UTC" + sign + pad(Math.floor(a / 60)) + ":" + pad(a % 60);
+      }
+
+      function zoneLabel(tz) {
+        const now = new Date();
+        if (!tz) {
+          const local = Intl.DateTimeFormat().resolvedOptions().timeZone || "Local";
+          return local.replace(/_/g, " ") + " · " + formatOffset(-now.getTimezoneOffset());
+        }
+        return tz.replace(/_/g, " ") + " · " + formatOffset(getOffsetMinutes(tz, now));
+      }
+
+      /* =========================================================
+         Clock factory — one reusable component (analog + digital)
+         ========================================================= */
+      const clocks = [];
+
+      function createClock(config) {
+        const cfg = Object.assign({
+          title: "Clock",
+          timeZone: null,        // null  → local time
+          defaultView: "digital",
+          headerHTML: ""
+        }, config);
+
+        /* ---------- markup ---------- */
+        const card = document.createElement("div");
+        card.className = "clock-card";
+        card.innerHTML =
+          '<p class="clock-title">' + cfg.title + '</p>' +
+          (cfg.headerHTML ? '<div class="card-extra">' + cfg.headerHTML + '</div>' : '') +
+          '<div class="view-toggle" role="group" aria-label="Clock view">' +
+            '<button type="button" class="view-btn" data-view="analog">' +
+              '<i class="bi bi-clock"></i>Analog' +
+            '</button>' +
+            '<button type="button" class="view-btn" data-view="digital">' +
+              '<i class="bi bi-stopwatch"></i>Digital' +
+            '</button>' +
+          '</div>' +
+          '<section class="clock-view view-analog d-none">' +
+            '<div class="clock-face">' +
+              '<div class="face-marks"></div>' +
+              '<div class="hand hand-hour"></div>' +
+              '<div class="hand hand-minute"></div>' +
+              '<div class="hand hand-second"></div>' +
+              '<div class="clock-center"></div>' +
+            '</div>' +
+            '<div class="small-time">--:--:-- <span>--</span></div>' +
+          '</section>' +
+          '<section class="clock-view view-digital">' +
+            '<div class="digital-time">' +
+              '<span class="d-hours">00</span>' +
+              '<span class="colon">:</span>' +
+              '<span class="d-minutes">00</span>' +
+              '<span class="colon">:</span>' +
+              '<span class="sec d-seconds">00</span>' +
+            '</div>' +
+            '<div class="ampm d-ampm">AM</div>' +
+          '</section>' +
+          '<div class="date-line">' +
+            '<div class="full-date">—</div>' +
+            '<div class="tz">—</div>' +
+          '</div>';
+
+        const el = {
+          faceMarks:  card.querySelector(".face-marks"),
+          hourHand:   card.querySelector(".hand-hour"),
+          minuteHand: card.querySelector(".hand-minute"),
+          secondHand: card.querySelector(".hand-second"),
+          smallTime:  card.querySelector(".small-time"),
+          dHours:     card.querySelector(".d-hours"),
+          dMinutes:   card.querySelector(".d-minutes"),
+          dSeconds:   card.querySelector(".d-seconds"),
+          dAmPm:      card.querySelector(".d-ampm"),
+          fullDate:   card.querySelector(".full-date"),
+          tzLine:     card.querySelector(".tz"),
+          toggle:     card.querySelector(".view-toggle"),
+          analogView: card.querySelector(".view-analog"),
+          digitalView:card.querySelector(".view-digital")
+        };
+
+        /* ---------- analog face construction ---------- */
+        function buildFace() {
+          const marks = el.faceMarks;
+          marks.innerHTML = "";
+
+          for (let i = 0; i < 60; i++) {
+            const tick = document.createElement("span");
+            tick.className = "tick" + (i % 5 === 0 ? " tick-major" : "");
+            tick.style.transform = "rotate(" + (i * 6) + "deg)";
+            marks.appendChild(tick);
+          }
+
+          const size = marks.clientWidth || 268;
+          const radius = Math.max(size / 2 - 40, 55);
+
+          [12, 3, 6, 9].forEach(function (num, idx) {
+            const angle = idx * 90;
+            const n = document.createElement("span");
+            n.className = "numeral";
+            n.textContent = num;
+            n.style.transform =
+              "translate(-50%, -50%) rotate(" + angle + "deg) " +
+              "translateY(-" + radius + "px) rotate(" + (-angle) + "deg)";
+            marks.appendChild(n);
+          });
+        }
+
+        /* ---------- view switching ---------- */
+        let currentView = cfg.defaultView;
+
+        function setView(view) {
+          currentView = view;
+          el.toggle.querySelectorAll(".view-btn").forEach(function (b) {
+            b.classList.toggle("active", b.dataset.view === view);
+          });
+          el.analogView.classList.toggle("d-none", view !== "analog");
+          el.digitalView.classList.toggle("d-none", view !== "digital");
+          if (view === "analog") buildFace();  // recalc size if it was hidden
+        }
+
+        /* ---------- timezone label ---------- */
+        function refreshZoneLabel() {
+          try {
+            el.tzLine.textContent = zoneLabel(cfg.timeZone);
+          } catch (err) {
+            el.tzLine.textContent = cfg.timeZone || "Local time";
+          }
+        }
+
+        function setTimeZone(tz) {
+          cfg.timeZone = tz || null;
+          zonedCacheKey = -1;   // force re-read
+          lastSecond = -1;      // force digital refresh
+          refreshZoneLabel();
+        }
+
+        /* ---------- per-frame update ---------- */
+        let lastSecond = -1;
+        let zonedCache = null;
+        let zonedCacheKey = -1;
+
+        function readZoned(now) {
+          const key = Math.floor(now.getTime() / 1000);
+          if (key !== zonedCacheKey) {
+            zonedCacheKey = key;
+            zonedCache = getZonedParts(cfg.timeZone, now);
+          }
+          return zonedCache;
+        }
+
+        function update(now) {
+          let h24, minute, second, weekday, monthName, dayNum, yearNum;
+
+          if (cfg.timeZone) {
+            const p = readZoned(now);
+            h24       = ((parseInt(p.hour, 10) % 24) + 24) % 24;
+            minute    = parseInt(p.minute, 10);
+            second    = parseInt(p.second, 10);
+            weekday   = p.weekday;
+            monthName = p.month;
+            dayNum    = p.day;
+            yearNum   = p.year;
+          } else {
+            h24       = now.getHours();
+            minute    = now.getMinutes();
+            second    = now.getSeconds();
+            weekday   = WEEKDAYS[now.getDay()];
+            monthName = MONTHS[now.getMonth()];
+            dayNum    = String(now.getDate());
+            yearNum   = String(now.getFullYear());
+          }
+
+          /* smooth analog sweep (ms resolution) */
+          const ms        = now.getMilliseconds();
+          const secFloat  = second + ms / 1000;
+          const minFloat  = minute + secFloat / 60;
+          const hourFloat = (h24 % 12) + minFloat / 60;
+
+          el.hourHand.style.transform   = "rotate(" + (hourFloat * 30) + "deg)";
+          el.minuteHand.style.transform = "rotate(" + (minFloat * 6) + "deg)";
+          el.secondHand.style.transform = "rotate(" + (secFloat * 6) + "deg)";
+
+          /* digital + date (only once per second) */
+          if (second !== lastSecond) {
+            lastSecond = second;
+
+            const h12 = h24 % 12 || 12;
+            const mer = h24 >= 12 ? "PM" : "AM";
+
+            el.dHours.textContent   = pad(h12);
+            el.dMinutes.textContent = pad(minute);
+            el.dSeconds.textContent = pad(second);
+            el.dAmPm.textContent    = mer;
+
+            el.smallTime.innerHTML =
+              pad(h12) + ":" + pad(minute) + ":" + pad(second) + " <span>" + mer + "</span>";
+
+            el.fullDate.innerHTML =
+              '<span class="weekday">' + weekday + "</span>, " +
+              monthName + " " + dayNum + ", " + yearNum;
+          }
+        }
+
+        /* ---------- wire up ---------- */
+        el.toggle.addEventListener("click", function (e) {
+          const btn = e.target.closest(".view-btn");
+          if (!btn) return;
+          setView(btn.dataset.view);
+        });
+
+        let resizeTimer;
+        window.addEventListener("resize", function () {
+          clearTimeout(resizeTimer);
+          resizeTimer = setTimeout(function () {
+            if (currentView === "analog") buildFace();
+          }, 150);
+        });
+
+        setView(cfg.defaultView);
+        refreshZoneLabel();
+
+        const api = {
+          card: card,
+          update: update,
+          setView: setView,
+          setTimeZone: setTimeZone,
+          refreshZoneLabel: refreshZoneLabel
+        };
+        clocks.push(api);
+        return api;
+      }
+
+      /* =========================================================
+         Build the page
+         ========================================================= */
+      const localCol = document.getElementById("localCol");
+      const worldCol = document.getElementById("worldCol");
+
+      /* ---------- 1. Local clock (digital by default) ---------- */
+      const localClock = createClock({
+        title: "Local time",
+        timeZone: null,
+        defaultView: "digital"
+      });
+      localCol.appendChild(localClock.card);
+
+      /* ---------- 2. World clock (all time zones) ---------- */
+      const FALLBACK_ZONES = [
+        "Africa/Cairo","Africa/Johannesburg","Africa/Lagos","Africa/Nairobi",
+        "America/Anchorage","America/Bogota","America/Chicago","America/Denver",
+        "America/Los_Angeles","America/Mexico_City","America/New_York","America/Phoenix",
+        "America/Sao_Paulo","America/Toronto","America/Vancouver",
+        "Asia/Bangkok","Asia/Dhaka","Asia/Dubai","Asia/Hong_Kong","Asia/Jakarta",
+        "Asia/Jerusalem","Asia/Karachi","Asia/Kathmandu","Asia/Kolkata","Asia/Manila",
+        "Asia/Riyadh","Asia/Seoul","Asia/Shanghai","Asia/Singapore","Asia/Tokyo",
+        "Australia/Adelaide","Australia/Brisbane","Australia/Melbourne","Australia/Perth",
+        "Australia/Sydney","Europe/Amsterdam","Europe/Berlin","Europe/Istanbul",
+        "Europe/London","Europe/Madrid","Europe/Moscow","Europe/Paris","Europe/Rome",
+        "Europe/Stockholm","Europe/Zurich","Pacific/Auckland","Pacific/Fiji",
+        "Pacific/Honolulu","UTC"
+      ];
+
+      let zones = [];
+      try {
+        if (typeof Intl.supportedValuesOf === "function") {
+          zones = Intl.supportedValuesOf("timeZone");
+        }
+      } catch (err) {
+        zones = [];
+      }
+      if (!zones || !zones.length) zones = FALLBACK_ZONES;
+
+      const optionHTML = ['<option value="UTC">UTC</option>'];
+      zones.forEach(function (z) {
+        if (z === "UTC") return;
+        optionHTML.push('<option value="' + z + '">' + z.replace(/_/g, " ") + "</option>");
+      });
+
+      const worldClock = createClock({
+        title: "World clock",
+        timeZone: "UTC",
+        defaultView: "digital",
+        headerHTML:
+          '<label class="visually-hidden" for="worldZone">Choose a time zone</label>' +
+          '<select id="worldZone" class="zone-select" aria-label="Choose a time zone">' +
+            optionHTML.join("") +
+          "</select>"
+      });
+      worldCol.appendChild(worldClock.card);
+
+      const zoneSelect = worldClock.card.querySelector("#worldZone");
+      zoneSelect.value = "UTC";
+      zoneSelect.addEventListener("change", function () {
+        worldClock.setTimeZone(zoneSelect.value);
+      });
+
+      /* ---------- 3. Single animation loop for all clocks ---------- */
+      function tickLoop() {
+        const now = new Date();
+        for (let i = 0; i < clocks.length; i++) clocks[i].update(now);
+        requestAnimationFrame(tickLoop);
+      }
+      requestAnimationFrame(tickLoop);
+    })();
+  </script>
+</body>
+</html>
