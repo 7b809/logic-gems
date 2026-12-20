@@ -1043,3 +1043,4 @@ if barstate.islast
         f_renderChunk(tbl2, 2, s2, e2, cap, tSize, hdrMeta, false)
         f_renderChunk(tbl1, 3, s3, e3, cap, tSize, hdrMeta, false)
         f_renderChunk(tbl4, 4, s4, e4, cap, tSize, hdrMeta, false)
+ 
