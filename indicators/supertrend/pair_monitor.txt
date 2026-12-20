@@ -1,5 +1,5 @@
 //@version=5
-indicator("Supertrend Pair Monitor — XM-TradeEdgePro Exact", overlay=true, max_bars_back=2000)
+indicator("Adv Supertrend Pair Monitor — XM-TradeEdgePro Exact", overlay=true, max_bars_back=2000)
 
 // ─────────────────────────────────────────────────────────────
 // Expiry is hardcoded as 261222 in all symbols below.
@@ -59,17 +59,21 @@ xmVpRows        = input.int(24, "VP Rows", minval=10, maxval=100, group=grpXm)
 xmVpVaPct       = input.float(70.0, "VP Value Area %", minval=50, maxval=95, step=5, group=grpXm)
 xmVpAccurate    = input.bool(true, "VP Accurate Volume Distribution", group=grpXm)
 
-grpMatch      = "Daily 09:00-15:45 IST Same-Time Pair Logic"
-niftySym      = input.string("NSE:NIFTY", "NIFTY Index Symbol (for Nearest Strike)", group=grpMatch)
-useCustomDate = input.bool(false, "Advanced: Inspect Selected Date (OFF = Auto Market Day)", group=grpMatch)
-targetDateInp = input.time(timestamp("2026-12-18 00:00 +0530"), "Selected IST Date (when Advanced ON)", group=grpMatch)
-enableMatch   = input.bool(true, "Enable Same-Time CE/PE Signal Check", group=grpMatch)
-uniqueTsOnly  = input.bool(true, "Show Unique Timestamps Only (Nearest Strike)", group=grpMatch)
-requireConf   = input.bool(true, "Require Confirmed Bar", group=grpMatch)
-maxSignals    = input.int(50, "Max Signals Across 4 Tables", minval=1, maxval=50, group=grpMatch)
-rowsPerTable  = input.int(25, "Rows Per Table (Max 25)", minval=1, maxval=25, group=grpMatch)
-sendWebhook   = input.bool(true, "Send Webhook on First Match (Live Session Only)", group=grpMatch)
-sendInvalidWh = input.bool(false, "Send Webhook With is_valid='no' at 15:45 IST (Live Session Only)", group=grpMatch)
+grpMatch         = "Daily 09:00-15:45 IST Same-Time Pair Logic"
+niftySym         = input.string("NSE:NIFTY", "NIFTY Index Symbol (for Nearest Strike)", group=grpMatch)
+useCustomDate    = input.bool(false, "Advanced: Inspect Selected Date (OFF = Auto Market Day)", group=grpMatch)
+targetDateInp    = input.time(timestamp("2026-12-18 00:00 +0530"), "Selected IST Date (when Advanced ON)", group=grpMatch)
+enableMatch      = input.bool(true, "Enable Same-Time CE/PE Signal Check", group=grpMatch)
+markOpeningShock = input.bool(true, "Flag Shock-Proof Signals (09:15-09:16)", group=grpMatch)
+shockCutoffHour  = input.int(9, "Shock Cutoff Hour (IST)", minval=9, maxval=15, group=grpMatch)
+shockCutoffMinIn = input.int(17, "Shock Cutoff Minute (IST)", minval=0, maxval=59, group=grpMatch)
+shockHoldBars    = input.int(0, "Shock-Proof Hold Bars (0 = Off)", minval=0, maxval=5, group=grpMatch)
+sendShockWh      = input.bool(false, "Send Webhook for Shock-Proof Rows (Default OFF)", group=grpMatch)
+uniqueTsOnly     = input.bool(true, "Show Unique Timestamps Only (Nearest Strike)", group=grpMatch)
+requireConf      = input.bool(true, "Require Confirmed Bar", group=grpMatch)
+maxSignals       = input.int(50, "Max Signals Across 4 Tables", minval=1, maxval=50, group=grpMatch)
+rowsPerTable     = input.int(25, "Rows Per Table (Max 25)", minval=1, maxval=25, group=grpMatch)
+sendWebhook      = input.bool(true, "Send Supertrend, XM Levels & Exit Webhooks (Live Session Only)", group=grpMatch)
 
 grpTbl      = "Table Display"
 showSecTime = input.bool(true, "Include Seconds in Timestamp", group=grpTbl)
@@ -117,7 +121,12 @@ f_calcEntryPrice(float confPrice, float slPrice, float atrVal) =>
             entry := math.min(entry, confPrice)
     entry
 
-// Exact copy of XM-TradeEdgePro calcSupertrend() and dchannel() logic.
+f_calcExitTarget(float entryPrc) =>
+    na(entryPrc) ? na :
+         entryPrc <= 120.0 ? entryPrc + 40.0 :
+         entryPrc <= 200.0 ? entryPrc + 50.0 :
+         entryPrc + 60.0
+
 f_xmSupertrend(float src, float factor, int len) =>
     float atrVal = ta.atr(len)
     float ub = src + factor * atrVal
@@ -141,7 +150,6 @@ f_xmDchannel(int len) =>
     int t = 0
     t := close > hh[1] ? 1 : close < ll[1] ? -1 : nz(t[1])
 
-// Same causal Fixed Range Volume Profile calculation used by XM-TradeEdgePro.
 f_xmCalcVpProfile(int lookback, int rows, float vaPct, bool accurate) =>
     int lb = math.min(lookback, bar_index + 1)
     float rhi = high
@@ -195,7 +203,7 @@ f_xmCalcVpProfile(int lookback, int rows, float vaPct, bool accurate) =>
     float val_p = rlo + di * bsz
     [poc_p, vah_p, val_p, rhi, rlo, bsz, total_vol, poc_i, ui, di, lb]
 
-f_calcStrikeBundle(int per, string sOpt, float mult, bool chgAtr, string mode, float atrM, float pct, int ticks) =>
+f_calcStrikeBundle(int per, string sOpt, float mult, bool chgAtr, string mode, float atrM, float pct, int ticks, int holdBars) =>
     // 1) Reference Supertrend
     float sNow  = f_srcVal(sOpt)
     float trNow = na(close[1]) ? (high - low) : math.max(high - low, math.max(math.abs(high - close[1]), math.abs(low - close[1])))
@@ -209,6 +217,8 @@ f_calcStrikeBundle(int per, string sOpt, float mult, bool chgAtr, string mode, f
     var float lastBuyPrice = na
     var float lastBuySl    = na
     var float lastBuyAtr   = na
+    var int   barsSinceBuy = 9999
+    var int   barsSinceSel = 9999
 
     float upRaw  = sNow - (mult * aNow)
     float dnRaw  = sNow + (mult * aNow)
@@ -221,6 +231,16 @@ f_calcStrikeBundle(int per, string sOpt, float mult, bool chgAtr, string mode, f
     int newTrend  = prevTrend == -1 and sNow > dnPrev ? 1 : prevTrend == 1 and sNow < upPrev ? -1 : prevTrend
     bool flipBuy  = prevTrend == -1 and newTrend == 1
     bool flipSell = prevTrend == 1  and newTrend == -1
+
+    if barstate.isconfirmed
+        barsSinceBuy := flipBuy  ? 0 : barsSinceBuy + 1
+        barsSinceSel := flipSell ? 0 : barsSinceSel + 1
+
+    bool holdBuyOk  = holdBars <= 0 ? true : (newTrend == 1  and barsSinceBuy >= holdBars and barsSinceBuy <= holdBars + 1)
+    bool holdSellOk = holdBars <= 0 ? true : (newTrend == -1 and barsSinceSel >= holdBars and barsSinceSel <= holdBars + 1)
+
+    int fbFlag = flipBuy  ? (holdBuyOk  ? 1 : 2) : 0
+    int fsFlag = flipSell ? (holdSellOk ? 1 : 2) : 0
 
     if flipBuy or flipSell
         lastSigTime := time
@@ -244,7 +264,6 @@ f_calcStrikeBundle(int per, string sOpt, float mult, bool chgAtr, string mode, f
         lastBuyAtr   := aNow
 
     // 2) Exact XM-TradeEdgePro signal, classification, VP routing and BUY SL/TP.
-    //    These calculations run independently inside each option symbol's request.security() context.
     float xmStVal = f_xmSupertrend(ohlc4, xmSens, 10)
     float xmEma150 = ta.ema(close, 150)
     float xmEma250 = ta.ema(close, 250)
@@ -259,9 +278,6 @@ f_calcStrikeBundle(int per, string sOpt, float mult, bool chgAtr, string mode, f
     float xmVolEma25 = ta.ema(volume, 25)
     float xmVolEma26 = ta.ema(volume, 26)
     bool xmVolOk = not na(xmVolEma26) and xmVolEma26 != 0 and (xmVolEma25 - xmVolEma26) / xmVolEma26 > 0
-
-    bool xmConfBull = (ta.crossover(close, xmStVal) or (ta.crossover(close, xmStVal)[1] and xmMainTrend[1] < 0)) and
-         xmMacd > 0 and xmMacd > xmMacd[1] and xmEma150 > xmEma250 and xmHma55 > xmHma55[2] and xmMainTrend > 0
 
     bool xmBull = ta.crossover(close, xmStVal) and
          (xmStrongOnly ? close > xmStrongFilter : close > 0) and
@@ -289,8 +305,6 @@ f_calcStrikeBundle(int per, string sOpt, float mult, bool chgAtr, string mode, f
     bool xmBullTrend = xmTrendState == 1
     bool xmStandardBuy = xmBull and not xmBullTrend
 
-    // VP is only needed on a confirmed XM BUY candidate. Calculate it on that bar
-    // to preserve the original result while avoiding 32 x 100 x 24 loops on every bar.
     float xmVpPoc = na
     float xmVpVal = na
     float xmVpRhi = na
@@ -335,7 +349,6 @@ f_calcStrikeBundle(int per, string sOpt, float mult, bool chgAtr, string mode, f
     var float xmBuyTp2 = na
     var float xmBuyTp3 = na
 
-    // Store values only when the exact original XM bull signal is confirmed.
     if xmBull and barstate.isconfirmed
         xmBuyTs := time
         xmBuyEntry := xmEffectiveEntry
@@ -344,13 +357,13 @@ f_calcStrikeBundle(int per, string sOpt, float mult, bool chgAtr, string mode, f
         xmBuyTp2 := xmTp2Out
         xmBuyTp3 := xmTp3Out
 
-    [close, newTrend, flipBuy ? 1 : 0, flipSell ? 1 : 0, buyNow ? 1 : 0, sellNow ? 1 : 0, stopLoss, lastSigTime, lastBuyPrice, lastBuySl, lastBuyAtr, xmBuyTs, xmBuyEntry, xmBuySl, xmBuyTp1, xmBuyTp2, xmBuyTp3]
+    [close, newTrend, fbFlag, fsFlag, buyNow ? 1 : 0, sellNow ? 1 : 0, stopLoss, lastSigTime, lastBuyPrice, lastBuySl, lastBuyAtr, xmBuyTs, xmBuyEntry, xmBuySl, xmBuyTp1, xmBuyTp2, xmBuyTp3]
 
 getStrikeData(simple string sym) =>
     request.security(
          sym,
          timeframe.period,
-         f_calcStrikeBundle(Periods, srcStr, Multiplier, changeATR, slMode, slAtrMult, slPct, slTicks),
+         f_calcStrikeBundle(Periods, srcStr, Multiplier, changeATR, slMode, slAtrMult, slPct, slTicks, shockHoldBars),
          gaps = barmerge.gaps_off,
          lookahead = barmerge.lookahead_off,
          ignore_invalid_symbol = true
@@ -363,6 +376,9 @@ f_lastMarketDayTs(int refTs, string tz) =>
 
 f_ymdFromTs(int ts, string tz) =>
     year(ts, tz) * 10000 + month(ts, tz) * 100 + dayofmonth(ts, tz)
+
+f_intStr(float v) =>
+    na(v) ? "0" : str.tostring(int(math.round(v)))
 
 // ─────────────────────────────────────────────────────────────
 // Fetch main NIFTY index LTP for nearest-strike selection
@@ -413,39 +429,41 @@ float niftyLtp = request.security(
 [pe14_ltp, pe14_tr, pe14_fb, pe14_fs, pe14_bn, pe14_sn, pe14_sl, pe14_ts, pe14_bp, pe14_bsl, pe14_batr, pe14_xts, pe14_xtse, pe14_xsl, pe14_xt1, pe14_xt2, pe14_xt3] = getStrikeData("NSE:NIFTY261222P26400")
 [pe15_ltp, pe15_tr, pe15_fb, pe15_fs, pe15_bn, pe15_sn, pe15_sl, pe15_ts, pe15_bp, pe15_bsl, pe15_batr, pe15_xts, pe15_xtse, pe15_xsl, pe15_xt1, pe15_xt2, pe15_xt3] = getStrikeData("NSE:NIFTY261222P26500")
 
-ceLtpArr    = array.from(ce00_ltp,  ce01_ltp,  ce02_ltp,  ce03_ltp,  ce04_ltp,  ce05_ltp,  ce06_ltp,  ce07_ltp,  ce08_ltp,  ce09_ltp,  ce10_ltp,  ce11_ltp,  ce12_ltp,  ce13_ltp,  ce14_ltp,  ce15_ltp)
-ceFbArr     = array.from(ce00_fb,   ce01_fb,   ce02_fb,   ce03_fb,   ce04_fb,   ce05_fb,   ce06_fb,   ce07_fb,   ce08_fb,   ce09_fb,   ce10_fb,   ce11_fb,   ce12_fb,   ce13_fb,   ce14_fb,   ce15_fb)
-ceFsArr     = array.from(ce00_fs,   ce01_fs,   ce02_fs,   ce03_fs,   ce04_fs,   ce05_fs,   ce06_fs,   ce07_fs,   ce08_fs,   ce09_fs,   ce10_fs,   ce11_fs,   ce12_fs,   ce13_fs,   ce14_fs,   ce15_fs)
-ceBuyPrcArr = array.from(ce00_bp,   ce01_bp,   ce02_bp,   ce03_bp,   ce04_bp,   ce05_bp,   ce06_bp,   ce07_bp,   ce08_bp,   ce09_bp,   ce10_bp,   ce11_bp,   ce12_bp,   ce13_bp,   ce14_bp,   ce15_bp)
-ceBuySlArr  = array.from(ce00_bsl,  ce01_bsl,  ce02_bsl,  ce03_bsl,  ce04_bsl,  ce05_bsl,  ce06_bsl,  ce07_bsl,  ce08_bsl,  ce09_bsl,  ce10_bsl,  ce11_bsl,  ce12_bsl,  ce13_bsl,  ce14_bsl,  ce15_bsl)
-ceBuyAtrArr = array.from(ce00_batr, ce01_batr, ce02_batr, ce03_batr, ce04_batr, ce05_batr, ce06_batr, ce07_batr, ce08_batr, ce09_batr, ce10_batr, ce11_batr, ce12_batr, ce13_batr, ce14_batr, ce15_batr)
+ceLtpArr     = array.from(ce00_ltp,  ce01_ltp,  ce02_ltp,  ce03_ltp,  ce04_ltp,  ce05_ltp,  ce06_ltp,  ce07_ltp,  ce08_ltp,  ce09_ltp,  ce10_ltp,  ce11_ltp,  ce12_ltp,  ce13_ltp,  ce14_ltp,  ce15_ltp)
+ceFbArr      = array.from(ce00_fb,   ce01_fb,   ce02_fb,   ce03_fb,   ce04_fb,   ce05_fb,   ce06_fb,   ce07_fb,   ce08_fb,   ce09_fb,   ce10_fb,   ce11_fb,   ce12_fb,   ce13_fb,   ce14_fb,   ce15_fb)
+ceFsArr      = array.from(ce00_fs,   ce01_fs,   ce02_fs,   ce03_fs,   ce04_fs,   ce05_fs,   ce06_fs,   ce07_fs,   ce08_fs,   ce09_fs,   ce10_fs,   ce11_fs,   ce12_fs,   ce13_fs,   ce14_fs,   ce15_fs)
+ceBuyPrcArr  = array.from(ce00_bp,   ce01_bp,   ce02_bp,   ce03_bp,   ce04_bp,   ce05_bp,   ce06_bp,   ce07_bp,   ce08_bp,   ce09_bp,   ce10_bp,   ce11_bp,   ce12_bp,   ce13_bp,   ce14_bp,   ce15_bp)
+ceBuySlArr   = array.from(ce00_bsl,  ce01_bsl,  ce02_bsl,  ce03_bsl,  ce04_bsl,  ce05_bsl,  ce06_bsl,  ce07_bsl,  ce08_bsl,  ce09_bsl,  ce10_bsl,  ce11_bsl,  ce12_bsl,  ce13_bsl,  ce14_bsl,  ce15_bsl)
+ceBuyAtrArr  = array.from(ce00_batr, ce01_batr, ce02_batr, ce03_batr, ce04_batr, ce05_batr, ce06_batr, ce07_batr, ce08_batr, ce09_batr, ce10_batr, ce11_batr, ce12_batr, ce13_batr, ce14_batr, ce15_batr)
 ceXmEntryArr = array.from(ce00_xtse, ce01_xtse, ce02_xtse, ce03_xtse, ce04_xtse, ce05_xtse, ce06_xtse, ce07_xtse, ce08_xtse, ce09_xtse, ce10_xtse, ce11_xtse, ce12_xtse, ce13_xtse, ce14_xtse, ce15_xtse)
-ceXmTsArr   = array.from(ce00_xts,  ce01_xts,  ce02_xts,  ce03_xts,  ce04_xts,  ce05_xts,  ce06_xts,  ce07_xts,  ce08_xts,  ce09_xts,  ce10_xts,  ce11_xts,  ce12_xts,  ce13_xts,  ce14_xts,  ce15_xts)
-ceXmSlArr   = array.from(ce00_xsl,  ce01_xsl,  ce02_xsl,  ce03_xsl,  ce04_xsl,  ce05_xsl,  ce06_xsl,  ce07_xsl,  ce08_xsl,  ce09_xsl,  ce10_xsl,  ce11_xsl,  ce12_xsl,  ce13_xsl,  ce14_xsl,  ce15_xsl)
-ceXmTp1Arr  = array.from(ce00_xt1,  ce01_xt1,  ce02_xt1,  ce03_xt1,  ce04_xt1,  ce05_xt1,  ce06_xt1,  ce07_xt1,  ce08_xt1,  ce09_xt1,  ce10_xt1,  ce11_xt1,  ce12_xt1,  ce13_xt1,  ce14_xt1,  ce15_xt1)
-ceXmTp2Arr  = array.from(ce00_xt2,  ce01_xt2,  ce02_xt2,  ce03_xt2,  ce04_xt2,  ce05_xt2,  ce06_xt2,  ce07_xt2,  ce08_xt2,  ce09_xt2,  ce10_xt2,  ce11_xt2,  ce12_xt2,  ce13_xt2,  ce14_xt2,  ce15_xt2)
-ceXmTp3Arr  = array.from(ce00_xt3,  ce01_xt3,  ce02_xt3,  ce03_xt3,  ce04_xt3,  ce05_xt3,  ce06_xt3,  ce07_xt3,  ce08_xt3,  ce09_xt3,  ce10_xt3,  ce11_xt3,  ce12_xt3,  ce13_xt3,  ce14_xt3,  ce15_xt3)
+ceXmTsArr    = array.from(ce00_xts,  ce01_xts,  ce02_xts,  ce03_xts,  ce04_xts,  ce05_xts,  ce06_xts,  ce07_xts,  ce08_xts,  ce09_xts,  ce10_xts,  ce11_xts,  ce12_xts,  ce13_xts,  ce14_xts,  ce15_xts)
+ceXmSlArr    = array.from(ce00_xsl,  ce01_xsl,  ce02_xsl,  ce03_xsl,  ce04_xsl,  ce05_xsl,  ce06_xsl,  ce07_xsl,  ce08_xsl,  ce09_xsl,  ce10_xsl,  ce11_xsl,  ce12_xsl,  ce13_xsl,  ce14_xsl,  ce15_xsl)
+ceXmTp1Arr   = array.from(ce00_xt1,  ce01_xt1,  ce02_xt1,  ce03_xt1,  ce04_xt1,  ce05_xt1,  ce06_xt1,  ce07_xt1,  ce08_xt1,  ce09_xt1,  ce10_xt1,  ce11_xt1,  ce12_xt1,  ce13_xt1,  ce14_xt1,  ce15_xt1)
+ceXmTp2Arr   = array.from(ce00_xt2,  ce01_xt2,  ce02_xt2,  ce03_xt2,  ce04_xt2,  ce05_xt2,  ce06_xt2,  ce07_xt2,  ce08_xt2,  ce09_xt2,  ce10_xt2,  ce11_xt2,  ce12_xt2,  ce13_xt2,  ce14_xt2,  ce15_xt2)
+ceXmTp3Arr   = array.from(ce00_xt3,  ce01_xt3,  ce02_xt3,  ce03_xt3,  ce04_xt3,  ce05_xt3,  ce06_xt3,  ce07_xt3,  ce08_xt3,  ce09_xt3,  ce10_xt3,  ce11_xt3,  ce12_xt3,  ce13_xt3,  ce14_xt3,  ce15_xt3)
 
-peLtpArr    = array.from(pe00_ltp,  pe01_ltp,  pe02_ltp,  pe03_ltp,  pe04_ltp,  pe05_ltp,  pe06_ltp,  pe07_ltp,  pe08_ltp,  pe09_ltp,  pe10_ltp,  pe11_ltp,  pe12_ltp,  pe13_ltp,  pe14_ltp,  pe15_ltp)
-peFbArr     = array.from(pe00_fb,   pe01_fb,   pe02_fb,   pe03_fb,   pe04_fb,   pe05_fb,   pe06_fb,   pe07_fb,   pe08_fb,   pe09_fb,   pe10_fb,   pe11_fb,   pe12_fb,   pe13_fb,   pe14_fb,   pe15_fb)
-peFsArr     = array.from(pe00_fs,   pe01_fs,   pe02_fs,   pe03_fs,   pe04_fs,   pe05_fs,   pe06_fs,   pe07_fs,   pe08_fs,   pe09_fs,   pe10_fs,   pe11_fs,   pe12_fs,   pe13_fs,   pe14_fs,   pe15_fs)
-peBuyPrcArr = array.from(pe00_bp,   pe01_bp,   pe02_bp,   pe03_bp,   pe04_bp,   pe05_bp,   pe06_bp,   pe07_bp,   pe08_bp,   pe09_bp,   pe10_bp,   pe11_bp,   pe12_bp,   pe13_bp,   pe14_bp,   pe15_bp)
-peBuySlArr  = array.from(pe00_bsl,  pe01_bsl,  pe02_bsl,  pe03_bsl,  pe04_bsl,  pe05_bsl,  pe06_bsl,  pe07_bsl,  pe08_bsl,  pe09_bsl,  pe10_bsl,  pe11_bsl,  pe12_bsl,  pe13_bsl,  pe14_bsl,  pe15_bsl)
-peBuyAtrArr = array.from(pe00_batr, pe01_batr, pe02_batr, pe03_batr, pe04_batr, pe05_batr, pe06_batr, pe07_batr, pe08_batr, pe09_batr, pe10_batr, pe11_batr, pe12_batr, pe13_batr, pe14_batr, pe15_batr)
+peLtpArr     = array.from(pe00_ltp,  pe01_ltp,  pe02_ltp,  pe03_ltp,  pe04_ltp,  pe05_ltp,  pe06_ltp,  pe07_ltp,  pe08_ltp,  pe09_ltp,  pe10_ltp,  pe11_ltp,  pe12_ltp,  pe13_ltp,  pe14_ltp,  pe15_ltp)
+peFbArr      = array.from(pe00_fb,   pe01_fb,   pe02_fb,   pe03_fb,   pe04_fb,   pe05_fb,   pe06_fb,   pe07_fb,   pe08_fb,   pe09_fb,   pe10_fb,   pe11_fb,   pe12_fb,   pe13_fb,   pe14_fb,   pe15_fb)
+peFsArr      = array.from(pe00_fs,   pe01_fs,   pe02_fs,   pe03_fs,   pe04_fs,   pe05_fs,   pe06_fs,   pe07_fs,   pe08_fs,   pe09_fs,   pe10_fs,   pe11_fs,   pe12_fs,   pe13_fs,   pe14_fs,   pe15_fs)
+peBuyPrcArr  = array.from(pe00_bp,   pe01_bp,   pe02_bp,   pe03_bp,   pe04_bp,   pe05_bp,   pe06_bp,   pe07_bp,   pe08_bp,   pe09_bp,   pe10_bp,   pe11_bp,   pe12_bp,   pe13_bp,   pe14_bp,   pe15_bp)
+peBuySlArr   = array.from(pe00_bsl,  pe01_bsl,  pe02_bsl,  pe03_bsl,  pe04_bsl,  pe05_bsl,  pe06_bsl,  pe07_bsl,  pe08_bsl,  pe09_bsl,  pe10_bsl,  pe11_bsl,  pe12_bsl,  pe13_bsl,  pe14_bsl,  pe15_bsl)
+peBuyAtrArr  = array.from(pe00_batr, pe01_batr, pe02_batr, pe03_batr, pe04_batr, pe05_batr, pe06_batr, pe07_batr, pe08_batr, pe09_batr, pe10_batr, pe11_batr, pe12_batr, pe13_batr, pe14_batr, pe15_batr)
 peXmEntryArr = array.from(pe00_xtse, pe01_xtse, pe02_xtse, pe03_xtse, pe04_xtse, pe05_xtse, pe06_xtse, pe07_xtse, pe08_xtse, pe09_xtse, pe10_xtse, pe11_xtse, pe12_xtse, pe13_xtse, pe14_xtse, pe15_xtse)
-peXmTsArr   = array.from(pe00_xts,  pe01_xts,  pe02_xts,  pe03_xts,  pe04_xts,  pe05_xts,  pe06_xts,  pe07_xts,  pe08_xts,  pe09_xts,  pe10_xts,  pe11_xts,  pe12_xts,  pe13_xts,  pe14_xts,  pe15_xts)
-peXmSlArr   = array.from(pe00_xsl,  pe01_xsl,  pe02_xsl,  pe03_xsl,  pe04_xsl,  pe05_xsl,  pe06_xsl,  pe07_xsl,  pe08_xsl,  pe09_xsl,  pe10_xsl,  pe11_xsl,  pe12_xsl,  pe13_xsl,  pe14_xsl,  pe15_xsl)
-peXmTp1Arr  = array.from(pe00_xt1,  pe01_xt1,  pe02_xt1,  pe03_xt1,  pe04_xt1,  pe05_xt1,  pe06_xt1,  pe07_xt1,  pe08_xt1,  pe09_xt1,  pe10_xt1,  pe11_xt1,  pe12_xt1,  pe13_xt1,  pe14_xt1,  pe15_xt1)
-peXmTp2Arr  = array.from(pe00_xt2,  pe01_xt2,  pe02_xt2,  pe03_xt2,  pe04_xt2,  pe05_xt2,  pe06_xt2,  pe07_xt2,  pe08_xt2,  pe09_xt2,  pe10_xt2,  pe11_xt2,  pe12_xt2,  pe13_xt2,  pe14_xt2,  pe15_xt2)
-peXmTp3Arr  = array.from(pe00_xt3,  pe01_xt3,  pe02_xt3,  pe03_xt3,  pe04_xt3,  pe05_xt3,  pe06_xt3,  pe07_xt3,  pe08_xt3,  pe09_xt3,  pe10_xt3,  pe11_xt3,  pe12_xt3,  pe13_xt3,  pe14_xt3,  pe15_xt3)
+peXmTsArr    = array.from(pe00_xts,  pe01_xts,  pe02_xts,  pe03_xts,  pe04_xts,  pe05_xts,  pe06_xts,  pe07_xts,  pe08_xts,  pe09_xts,  pe10_xts,  pe11_xts,  pe12_xts,  pe13_xts,  pe14_xts,  pe15_xts)
+peXmSlArr    = array.from(pe00_xsl,  pe01_xsl,  pe02_xsl,  pe03_xsl,  pe04_xsl,  pe05_xsl,  pe06_xsl,  pe07_xsl,  pe08_xsl,  pe09_xsl,  pe10_xsl,  pe11_xsl,  pe12_xsl,  pe13_xsl,  pe14_xsl,  pe15_xsl)
+peXmTp1Arr   = array.from(pe00_xt1,  pe01_xt1,  pe02_xt1,  pe03_xt1,  pe04_xt1,  pe05_xt1,  pe06_xt1,  pe07_xt1,  pe08_xt1,  pe09_xt1,  pe10_xt1,  pe11_xt1,  pe12_xt1,  pe13_xt1,  pe14_xt1,  pe15_xt1)
+peXmTp2Arr   = array.from(pe00_xt2,  pe01_xt2,  pe02_xt2,  pe03_xt2,  pe04_xt2,  pe05_xt2,  pe06_xt2,  pe07_xt2,  pe08_xt2,  pe09_xt2,  pe10_xt2,  pe11_xt2,  pe12_xt2,  pe13_xt2,  pe14_xt2,  pe15_xt2)
+peXmTp3Arr   = array.from(pe00_xt3,  pe01_xt3,  pe02_xt3,  pe03_xt3,  pe04_xt3,  pe05_xt3,  pe06_xt3,  pe07_xt3,  pe08_xt3,  pe09_xt3,  pe10_xt3,  pe11_xt3,  pe12_xt3,  pe13_xt3,  pe14_xt3,  pe15_xt3)
 
 // ─────────────────────────────────────────────────────────────
-// IST Session & Date Filter Helpers (09:00 to 15:45 IST)
+// IST Session & Shock-Proof Filter Helpers (09:00 to 15:45 IST)
 // ─────────────────────────────────────────────────────────────
 int istHour         = hour(time, IST_TZ)
 int istMinute       = minute(time, IST_TZ)
 int istMinOfDay     = istHour * 60 + istMinute
+int shockCutoffMin  = shockCutoffHour * 60 + shockCutoffMinIn
 bool inSessionWin   = (istMinOfDay >= 540) and (istMinOfDay <= 945)
+bool inTimeShockWin = markOpeningShock and (istMinOfDay < shockCutoffMin)
 int istYmd          = f_ymdFromTs(time, IST_TZ)
 
 int rawNowYmd       = f_ymdFromTs(timenow, IST_TZ)
@@ -469,44 +487,62 @@ f_strikeIdx(int strike) =>
 // ─────────────────────────────────────────────────────────────
 // Signal Buffer for Active IST Date (Last Market Day by default)
 // ─────────────────────────────────────────────────────────────
-var int      curSessionYmd    = na
-var bool     firstMatchSent   = false
-var bool     invalidSentToday = false
+var int      curSessionYmd   = na
+var int      sigSeqCounter   = 0
+var int      lastWhBarTime   = na
 
-var int[]    sigBarTimes      = array.new_int()
-var int[]    sigStrikes       = array.new_int()
-var string[] sigPairs         = array.new_string()
-var string[] sigTimesIst      = array.new_string()
-var float[]  sigCeLtp         = array.new_float()
-var float[]  sigPeLtp         = array.new_float()
-var float[]  sigConfPrice     = array.new_float()
-var float[]  sigEntryPrice    = array.new_float()
-var float[]  sigNiftyLtp      = array.new_float()
-var string[] sigEntryHitIst   = array.new_string()
-var float[]  sigPrevLegLtp    = array.new_float()
-var bool[]   sigXmLocked      = array.new_bool()
-var float[]  sigXmEntry       = array.new_float()
-var float[]  sigXmSl          = array.new_float()
-var float[]  sigXmTp1         = array.new_float()
-var float[]  sigXmTp2         = array.new_float()
-var float[]  sigXmTp3         = array.new_float()
+var int[]    sigBarTimes     = array.new_int()
+var string[] sigTagId        = array.new_string()
+var string[] sigEventKey     = array.new_string()
+var int[]    sigStrikes      = array.new_int()
+var string[] sigPairs        = array.new_string()
+var bool[]   sigIsShock      = array.new_bool()
+var string[] sigTimesIst     = array.new_string()
+var float[]  sigCeLtp        = array.new_float()
+var float[]  sigPeLtp        = array.new_float()
+var float[]  sigConfPrice    = array.new_float()
+var float[]  sigEntryPrice   = array.new_float()
+var float[]  sigExitTarget   = array.new_float()
+var bool[]   sigExitSent     = array.new_bool()
+var bool[]   sigExitPending  = array.new_bool()
+var float[]  sigNiftyLtp     = array.new_float()
+var string[] sigEntryHitIst  = array.new_string()
+var float[]  sigPrevLegLtp   = array.new_float()
+var bool[]   sigXmLocked     = array.new_bool()
+var bool[]   sigXmSent       = array.new_bool()
+var int[]    sigLastXmTs     = array.new_int()
+var bool[]   sigXmPendingWh  = array.new_bool()
+var float[]  sigXmEntry      = array.new_float()
+var float[]  sigXmSl         = array.new_float()
+var float[]  sigXmTp1        = array.new_float()
+var float[]  sigXmTp2        = array.new_float()
+var float[]  sigXmTp3        = array.new_float()
 
 if na(curSessionYmd) or activeYmd != curSessionYmd
-    curSessionYmd    := activeYmd
-    firstMatchSent   := false
-    invalidSentToday := false
+    curSessionYmd := activeYmd
+    sigSeqCounter := 0
+    lastWhBarTime := na
     array.clear(sigBarTimes)
+    array.clear(sigTagId)
+    array.clear(sigEventKey)
     array.clear(sigStrikes)
     array.clear(sigPairs)
+    array.clear(sigIsShock)
     array.clear(sigTimesIst)
     array.clear(sigCeLtp)
     array.clear(sigPeLtp)
     array.clear(sigConfPrice)
     array.clear(sigEntryPrice)
+    array.clear(sigExitTarget)
+    array.clear(sigExitSent)
+    array.clear(sigExitPending)
     array.clear(sigNiftyLtp)
     array.clear(sigEntryHitIst)
     array.clear(sigPrevLegLtp)
     array.clear(sigXmLocked)
+    array.clear(sigXmSent)
+    array.clear(sigLastXmTs)
+    array.clear(sigXmPendingWh)
     array.clear(sigXmEntry)
     array.clear(sigXmSl)
     array.clear(sigXmTp1)
@@ -533,83 +569,157 @@ f_hasSignalKey(int barTs, int strike, string pairCode) =>
                 break
     exists
 
-f_storeSignal(int strike, string pairCode, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3, bool canSendWebhook) =>
-    string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
-    string tsIst  = str.format_time(time, fmtIst, IST_TZ)
-    string tsFull = str.format_time(time, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
+f_sendSupertrendWebhook(string tagId, string eventKey, int strike, string pairCode, bool isShockRow, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp) =>
+    bool   isCeBuy    = pairCode == "CE_BUY+PE_SELL"
+    string sideStr    = isCeBuy ? "CE" : "PE"
+    string ceSigLabel = isCeBuy ? "BUY" : "SELL"
+    string peSigLabel = isCeBuy ? "SELL" : "BUY"
+    string dateOnly   = str.format_time(time, "yyyy-MM-dd", IST_TZ)
+    string tsFull     = str.format_time(time, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
+
+    string payload =
+         '{"webhook_type":"supertrend_webhook"' +
+         ',"tag_id":"' + tagId + '"' +
+         ',"signal_event":"' + eventKey + '"' +
+         ',"is_shock":' + (isShockRow ? "true" : "false") +
+         ',"is_valid":"yes"' +
+         ',"meta":{"date":"' + dateOnly + '"' +
+         ',"datetime_ist":"' + tsFull + '"' +
+         ',"expiry":"261222"' +
+         ',"nifty_ltp":' + (na(spotLtp) ? "null" : str.tostring(spotLtp, format.mintick)) +
+         ',"strike":' + str.tostring(strike) +
+         ',"option_side":"' + sideStr + '"' +
+         ',"ce_symbol":"NSE:NIFTY261222C' + str.tostring(strike) + '"' +
+         ',"pe_symbol":"NSE:NIFTY261222P' + str.tostring(strike) + '"' +
+         ',"ce_signal":"' + ceSigLabel + '"' +
+         ',"pe_signal":"' + peSigLabel + '"' +
+         ',"pair":"' + pairCode + '"' +
+         ',"entry_model":"' + entryModel + '"' +
+         ',"ce_ltp":' + (na(cLtp) ? "null" : str.tostring(cLtp, format.mintick)) +
+         ',"pe_ltp":' + (na(pLtp) ? "null" : str.tostring(pLtp, format.mintick)) +
+         ',"confirmed_price":' + (na(confPrc) ? "null" : str.tostring(confPrc, format.mintick)) +
+         ',"entry_price":' + (na(entryPrc) ? "null" : str.tostring(entryPrc, format.mintick)) + '}}'
+
+    alert(payload, alert.freq_once_per_bar)
+    true
+
+f_sendXmLevelsWebhook(string tagId, string eventKey, int strike, string pairCode, bool isShockRow, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3) =>
+    bool   isCeBuy  = pairCode == "CE_BUY+PE_SELL"
+    string sideStr  = isCeBuy ? "CE" : "PE"
+    string dateOnly = str.format_time(time, "yyyy-MM-dd", IST_TZ)
+    string tsFull   = str.format_time(time, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
+    string xmIst    = na(xmTs) ? tsFull : (str.format_time(xmTs, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST")
+    string tpLevels = f_intStr(xmTp1) + "_" + f_intStr(xmTp2) + "_" + f_intStr(xmTp3)
+    string slLevel  = f_intStr(xmSl)
+
+    string payload =
+         '{"webhook_type":"xm_levels_webhook"' +
+         ',"tag_id":"' + tagId + '"' +
+         ',"signal_event":"' + eventKey + '"' +
+         ',"TARGET_LEVELS":"' + tpLevels + '"' +
+         ',"STOPLOSS":"' + slLevel + '"' +
+         ',"is_shock":' + (isShockRow ? "true" : "false") +
+         ',"is_valid":"yes"' +
+         ',"meta":{"date":"' + dateOnly + '"' +
+         ',"datetime_ist":"' + tsFull + '"' +
+         ',"xm_signal_ist":"' + xmIst + '"' +
+         ',"strike":' + str.tostring(strike) +
+         ',"option_side":"' + sideStr + '"' +
+         ',"pair":"' + pairCode + '"' +
+         ',"xm_entry_exact":' + (na(xmEntry) ? "null" : str.tostring(xmEntry, format.mintick)) +
+         ',"xm_sl_exact":' + (na(xmSl) ? "null" : str.tostring(xmSl, format.mintick)) +
+         ',"xm_tp1_exact":' + (na(xmTp1) ? "null" : str.tostring(xmTp1, format.mintick)) +
+         ',"xm_tp2_exact":' + (na(xmTp2) ? "null" : str.tostring(xmTp2, format.mintick)) +
+         ',"xm_tp3_exact":' + (na(xmTp3) ? "null" : str.tostring(xmTp3, format.mintick)) + '}}'
+
+    alert(payload, alert.freq_once_per_bar)
+    true
+
+f_sendExitWebhook(string tagId, string eventKey, float targetVal) =>
+    string payload =
+         '{"tagid":"' + tagId + '"' +
+         ',"eventid":"' + eventKey + '"' +
+         ',"target":' + f_intStr(targetVal) +
+         ',"exit":true}'
+
+    alert(payload, alert.freq_once_per_bar)
+    true
+
+f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3, bool canSendWebhook) =>
+    string fmtIst   = showSecTime ? "HH:mm:ss" : "HH:mm"
+    string tsIst    = str.format_time(time, fmtIst, IST_TZ)
+    string ymdTag   = str.format_time(time, "yyyyMMdd", IST_TZ)
+    string hmsTag   = str.format_time(time, "HHmmss", IST_TZ)
 
     bool   isCeBuy    = pairCode == "CE_BUY+PE_SELL"
+    string sideStr    = isCeBuy ? "CE" : "PE"
     float  buyLegLtp  = isCeBuy ? cLtp : pLtp
     string initHitIst = (not na(entryPrc) and not na(buyLegLtp) and buyLegLtp <= entryPrc) ? tsIst : "—"
+    float  exitTgt    = f_calcExitTarget(entryPrc)
+
+    string seqPad   = seqNum < 10 ? "0" + str.tostring(seqNum) : str.tostring(seqNum)
+    string tagId    = ymdTag + "-" + hmsTag + "-" + str.tostring(strike) + sideStr + "-" + seqPad
+    string eventKey = str.tostring(strike) + "_" + sideStr + "_" + f_intStr(confPrc) + "_" + f_intStr(entryPrc)
+
     bool   xmMatchNow = not na(xmTs) and (xmTs >= time)
+    bool   sentSt     = false
 
     array.push(sigBarTimes,    time)
+    array.push(sigTagId,       tagId)
+    array.push(sigEventKey,    eventKey)
     array.push(sigStrikes,     strike)
     array.push(sigPairs,       pairCode)
+    array.push(sigIsShock,     isShockRow)
     array.push(sigTimesIst,    tsIst)
     array.push(sigCeLtp,       cLtp)
     array.push(sigPeLtp,       pLtp)
     array.push(sigConfPrice,   confPrc)
     array.push(sigEntryPrice,  entryPrc)
+    array.push(sigExitTarget,  exitTgt)
+    array.push(sigExitSent,    false)
+    array.push(sigExitPending, false)
     array.push(sigNiftyLtp,    spotLtp)
     array.push(sigEntryHitIst, initHitIst)
     array.push(sigPrevLegLtp,  buyLegLtp)
     array.push(sigXmLocked,    xmMatchNow)
+    array.push(sigXmSent,      false)
+    array.push(sigLastXmTs,    xmMatchNow ? xmTs : na)
+    array.push(sigXmPendingWh, false)
     array.push(sigXmEntry,     xmMatchNow ? xmEntry : na)
     array.push(sigXmSl,        xmMatchNow ? xmSl  : na)
     array.push(sigXmTp1,       xmMatchNow ? xmTp1 : na)
     array.push(sigXmTp2,       xmMatchNow ? xmTp2 : na)
     array.push(sigXmTp3,       xmMatchNow ? xmTp3 : na)
 
-    bool sent = false
     if canSendWebhook
-        string ceSigLabel = isCeBuy ? "BUY" : "SELL"
-        string peSigLabel = isCeBuy ? "SELL" : "BUY"
-        string dateOnly   = str.format_time(time, "yyyy-MM-dd", IST_TZ)
+        sentSt := f_sendSupertrendWebhook(tagId, eventKey, strike, pairCode, isShockRow, cLtp, pLtp, confPrc, entryPrc, spotLtp)
+        if xmMatchNow
+            // Defer first XM webhook to next confirmed bar if supertrend_webhook already used this bar.
+            array.set(sigXmPendingWh, array.size(sigXmPendingWh) - 1, true)
+    sentSt
 
-        string payload =
-             '{"date":"' + dateOnly +
-             '","datetime_ist":"' + tsFull +
-             '","nifty_ltp":' + (na(spotLtp) ? "null" : str.tostring(spotLtp, format.mintick)) +
-             ',"strike":' + str.tostring(strike) +
-             ',"ce_symbol":"NSE:NIFTY261222C' + str.tostring(strike) +
-             '","pe_symbol":"NSE:NIFTY261222P' + str.tostring(strike) +
-             '","ce_signal":"' + ceSigLabel +
-             '","pe_signal":"' + peSigLabel +
-             '","pair":"' + pairCode +
-             '","entry_model":"' + entryModel +
-             '","ce_ltp":' + (na(cLtp) ? "null" : str.tostring(cLtp, format.mintick)) +
-             ',"pe_ltp":' + (na(pLtp) ? "null" : str.tostring(pLtp, format.mintick)) +
-             ',"confirmed_price":' + (na(confPrc) ? "null" : str.tostring(confPrc, format.mintick)) +
-             ',"entry_price":' + (na(entryPrc) ? "null" : str.tostring(entryPrc, format.mintick)) +
-             ',"entry_hit_ist":' + (initHitIst == "—" ? "null" : '"' + initHitIst + '"') +
-             ',"xm_entry":' + (xmMatchNow and not na(xmEntry) ? str.tostring(xmEntry, format.mintick) : "null") +
-             ',"xm_sl":' + (xmMatchNow and not na(xmSl) ? str.tostring(xmSl, format.mintick) : "null") +
-             ',"xm_tp1":' + (xmMatchNow and not na(xmTp1) ? str.tostring(xmTp1, format.mintick) : "null") +
-             ',"xm_tp2":' + (xmMatchNow and not na(xmTp2) ? str.tostring(xmTp2, format.mintick) : "null") +
-             ',"xm_tp3":' + (xmMatchNow and not na(xmTp3) ? str.tostring(xmTp3, format.mintick) : "null") +
-             ',"is_valid":"yes"}'
-
-        alert(payload, alert.freq_once_per_bar)
-        sent := true
-    sent
-
-// Track entry_price touch/cross & first XM BUY SL/TP at or after signal time
+// Track entry_price touch/cross, lock FIRST XM BUY levels for table, send 1-to-1 XM webhook, and monitor Exit Target
 if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
     int storedSz = array.size(sigStrikes)
     if storedSz > 0
         string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
         string tsIst  = str.format_time(time, fmtIst, IST_TZ)
         for k = 0 to storedSz - 1
-            int    sigTs   = array.get(sigBarTimes, k)
-            string hitTs   = array.get(sigEntryHitIst, k)
-            int    stk     = array.get(sigStrikes, k)
-            string pr      = array.get(sigPairs, k)
-            bool   isCeBuy = pr == "CE_BUY+PE_SELL"
-            float  entryP  = array.get(sigEntryPrice, k)
-            float  prevLtp = array.get(sigPrevLegLtp, k)
-            int    sIdx    = f_strikeIdx(stk)
-            float  curLtp  = sIdx >= 0 ? (isCeBuy ? ceLtpArr.get(sIdx) : peLtpArr.get(sIdx)) : na
+            int    sigTs    = array.get(sigBarTimes, k)
+            string tagId    = array.get(sigTagId, k)
+            string eventKey = array.get(sigEventKey, k)
+            string hitTs    = array.get(sigEntryHitIst, k)
+            int    stk      = array.get(sigStrikes, k)
+            string pr       = array.get(sigPairs, k)
+            bool   isShock  = array.get(sigIsShock, k)
+            bool   isCeBuy  = pr == "CE_BUY+PE_SELL"
+            float  entryP   = array.get(sigEntryPrice, k)
+            float  exitTgt  = array.get(sigExitTarget, k)
+            bool   exitSent = array.get(sigExitSent, k)
+            bool   exitPend = array.get(sigExitPending, k)
+            float  prevLtp  = array.get(sigPrevLegLtp, k)
+            int    sIdx     = f_strikeIdx(stk)
+            float  curLtp   = sIdx >= 0 ? (isCeBuy ? ceLtpArr.get(sIdx) : peLtpArr.get(sIdx)) : na
 
             if time > sigTs and hitTs == "—" and not na(entryP) and not na(curLtp)
                 bool crossedDown = not na(prevLtp) and (prevLtp > entryP) and (curLtp <= entryP)
@@ -621,77 +731,144 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
             if not na(curLtp)
                 array.set(sigPrevLegLtp, k, curLtp)
 
-            bool xmLocked = array.get(sigXmLocked, k)
-            if not xmLocked and sIdx >= 0 and time >= sigTs
-                int   xTs = isCeBuy ? ceXmTsArr.get(sIdx)  : peXmTsArr.get(sIdx)
+            bool xmLocked  = array.get(sigXmLocked, k)
+            bool xmSent    = array.get(sigXmSent, k)
+            bool pendingWh = array.get(sigXmPendingWh, k)
+            bool whAllowed = sendWebhook and isLiveSession and (not isShock or sendShockWh)
+
+            if sIdx >= 0 and time >= sigTs
+                int   xTs    = isCeBuy ? ceXmTsArr.get(sIdx)    : peXmTsArr.get(sIdx)
                 float xEntry = isCeBuy ? ceXmEntryArr.get(sIdx) : peXmEntryArr.get(sIdx)
-                float xSl = isCeBuy ? ceXmSlArr.get(sIdx)  : peXmSlArr.get(sIdx)
-                float xT1 = isCeBuy ? ceXmTp1Arr.get(sIdx) : peXmTp1Arr.get(sIdx)
-                float xT2 = isCeBuy ? ceXmTp2Arr.get(sIdx) : peXmTp2Arr.get(sIdx)
-                float xT3 = isCeBuy ? ceXmTp3Arr.get(sIdx) : peXmTp3Arr.get(sIdx)
-                if not na(xTs) and xTs >= sigTs
+                float xSl    = isCeBuy ? ceXmSlArr.get(sIdx)    : peXmSlArr.get(sIdx)
+                float xT1    = isCeBuy ? ceXmTp1Arr.get(sIdx)   : peXmTp1Arr.get(sIdx)
+                float xT2    = isCeBuy ? ceXmTp2Arr.get(sIdx)   : peXmTp2Arr.get(sIdx)
+                float xT3    = isCeBuy ? ceXmTp3Arr.get(sIdx)   : peXmTp3Arr.get(sIdx)
+
+                // 1) Lock table XM values ONCE on the first XM BUY >= sigTs (independent of whAllowed)
+                if not xmLocked and not na(xTs) and xTs >= sigTs
                     array.set(sigXmLocked, k, true)
+                    array.set(sigLastXmTs, k, xTs)
                     array.set(sigXmEntry,  k, xEntry)
                     array.set(sigXmSl,     k, xSl)
                     array.set(sigXmTp1,    k, xT1)
                     array.set(sigXmTp2,    k, xT2)
                     array.set(sigXmTp3,    k, xT3)
+                    xmLocked := true
+
+                // 2) Send AT MOST ONE XM webhook for this tag_id using the locked first XM values
+                if xmLocked and not xmSent and whAllowed
+                    if na(lastWhBarTime) or time > lastWhBarTime
+                        int   curTs    = array.get(sigLastXmTs, k)
+                        float curEntry = array.get(sigXmEntry, k)
+                        float curSl    = array.get(sigXmSl, k)
+                        float curT1    = array.get(sigXmTp1, k)
+                        float curT2    = array.get(sigXmTp2, k)
+                        float curT3    = array.get(sigXmTp3, k)
+                        bool sentXm = f_sendXmLevelsWebhook(tagId, eventKey, stk, pr, isShock, curTs, curEntry, curSl, curT1, curT2, curT3)
+                        if sentXm
+                            lastWhBarTime := time
+                            array.set(sigXmSent,      k, true)
+                            array.set(sigXmPendingWh, k, false)
+                    else
+                        array.set(sigXmPendingWh, k, true)
+                else if pendingWh and not xmSent and whAllowed and (na(lastWhBarTime) or time > lastWhBarTime)
+                    int   curTs    = array.get(sigLastXmTs, k)
+                    float curEntry = array.get(sigXmEntry, k)
+                    float curSl    = array.get(sigXmSl, k)
+                    float curT1    = array.get(sigXmTp1, k)
+                    float curT2    = array.get(sigXmTp2, k)
+                    float curT3    = array.get(sigXmTp3, k)
+                    bool sentXm = f_sendXmLevelsWebhook(tagId, eventKey, stk, pr, isShock, curTs, curEntry, curSl, curT1, curT2, curT3)
+                    if sentXm
+                        lastWhBarTime := time
+                        array.set(sigXmSent,      k, true)
+                        array.set(sigXmPendingWh, k, false)
+
+            // 3) Internal Exit Target Monitor (<=120: +40, >120 & <=200: +50, >200: +60)
+            if not exitSent and not na(exitTgt) and time > sigTs
+                bool hitTargetNow = not na(curLtp) and curLtp >= exitTgt
+                if hitTargetNow or exitPend
+                    if whAllowed
+                        if na(lastWhBarTime) or time > lastWhBarTime
+                            bool sentEx = f_sendExitWebhook(tagId, eventKey, exitTgt)
+                            if sentEx
+                                lastWhBarTime := time
+                                array.set(sigExitSent,    k, true)
+                                array.set(sigExitPending, k, false)
+                        else
+                            array.set(sigExitPending, k, true)
 
 bool barAllowed = not requireConf or barstate.isconfirmed
 bool dateMatch  = (istYmd == activeYmd)
 
 if enableMatch and dateMatch and inSessionWin and barAllowed
-    bool allowWhNow = sendWebhook and isLiveSession and not firstMatchSent
     if uniqueTsOnly
         if not f_hasTimestamp(time) and array.size(sigStrikes) < maxSignals
             int    bestIdx    = -1
             int    bestStrike = 0
             string bestPair   = ""
+            bool   bestShock  = false
             float  bestDist   = 1e18
 
             for i = 0 to 15
                 int strike = 25000 + i * 100
 
-                bool ceBuySameTime  = (ceFbArr.get(i) == 1)
-                bool ceSellSameTime = (ceFsArr.get(i) == 1)
-                bool peBuySameTime  = (peFbArr.get(i) == 1)
-                bool peSellSameTime = (peFsArr.get(i) == 1)
+                int ceFb = ceFbArr.get(i)
+                int ceFs = ceFsArr.get(i)
+                int peFb = peFbArr.get(i)
+                int peFs = peFsArr.get(i)
+
+                bool ceBuySameTime  = (ceFb >= 1)
+                bool ceSellSameTime = (ceFs >= 1)
+                bool peBuySameTime  = (peFb >= 1)
+                bool peSellSameTime = (peFs >= 1)
 
                 bool pairCeBuyPeSell = ceBuySameTime and peSellSameTime
                 bool pairPeBuyCeSell = peBuySameTime and ceSellSameTime
 
                 if pairCeBuyPeSell or pairPeBuyCeSell
                     string pairCode = pairCeBuyPeSell ? "CE_BUY+PE_SELL" : "PE_BUY+CE_SELL"
+                    bool   holdFail = pairCeBuyPeSell ? (ceFb == 2 or peFs == 2) : (peFb == 2 or ceFs == 2)
+                    bool   isShock  = inTimeShockWin or holdFail
                     float  dist     = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
                     if dist < bestDist
                         bestDist   := dist
                         bestIdx    := i
                         bestStrike := strike
                         bestPair   := pairCode
+                        bestShock  := isShock
 
             if bestIdx >= 0
-                bool   isCeBuy   = bestPair == "CE_BUY+PE_SELL"
-                float  confPrc   = isCeBuy ? ceBuyPrcArr.get(bestIdx)  : peBuyPrcArr.get(bestIdx)
-                float  buySlVal  = isCeBuy ? ceBuySlArr.get(bestIdx)   : peBuySlArr.get(bestIdx)
-                float  buyAtrVal = isCeBuy ? ceBuyAtrArr.get(bestIdx)  : peBuyAtrArr.get(bestIdx)
-                float  entryPrc  = f_calcEntryPrice(confPrc, buySlVal, buyAtrVal)
-                int    xmTs      = isCeBuy ? ceXmTsArr.get(bestIdx)    : peXmTsArr.get(bestIdx)
-                float  xmEntry   = isCeBuy ? ceXmEntryArr.get(bestIdx) : peXmEntryArr.get(bestIdx)
-                float  xmSl      = isCeBuy ? ceXmSlArr.get(bestIdx)    : peXmSlArr.get(bestIdx)
-                float  xmT1      = isCeBuy ? ceXmTp1Arr.get(bestIdx)   : peXmTp1Arr.get(bestIdx)
-                float  xmT2      = isCeBuy ? ceXmTp2Arr.get(bestIdx)   : peXmTp2Arr.get(bestIdx)
-                float  xmT3      = isCeBuy ? ceXmTp3Arr.get(bestIdx)   : peXmTp3Arr.get(bestIdx)
-                bool   didSend   = f_storeSignal(bestStrike, bestPair, ceLtpArr.get(bestIdx), peLtpArr.get(bestIdx), confPrc, entryPrc, niftyLtp, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
-                if didSend
-                    firstMatchSent := true
+                bool   isCeBuy    = bestPair == "CE_BUY+PE_SELL"
+                float  confPrc    = isCeBuy ? ceBuyPrcArr.get(bestIdx)  : peBuyPrcArr.get(bestIdx)
+                float  buySlVal   = isCeBuy ? ceBuySlArr.get(bestIdx)   : peBuySlArr.get(bestIdx)
+                float  buyAtrVal  = isCeBuy ? ceBuyAtrArr.get(bestIdx)  : peBuyAtrArr.get(bestIdx)
+                float  entryPrc   = f_calcEntryPrice(confPrc, buySlVal, buyAtrVal)
+                int    xmTs       = isCeBuy ? ceXmTsArr.get(bestIdx)    : peXmTsArr.get(bestIdx)
+                float  xmEntry    = isCeBuy ? ceXmEntryArr.get(bestIdx) : peXmEntryArr.get(bestIdx)
+                float  xmSl       = isCeBuy ? ceXmSlArr.get(bestIdx)    : peXmSlArr.get(bestIdx)
+                float  xmT1       = isCeBuy ? ceXmTp1Arr.get(bestIdx)   : peXmTp1Arr.get(bestIdx)
+                float  xmT2       = isCeBuy ? ceXmTp2Arr.get(bestIdx)   : peXmTp2Arr.get(bestIdx)
+                float  xmT3       = isCeBuy ? ceXmTp3Arr.get(bestIdx)   : peXmTp3Arr.get(bestIdx)
+                bool   whEligible = not bestShock or sendShockWh
+                bool   allowWhNow = sendWebhook and isLiveSession and whEligible
+                sigSeqCounter += 1
+                bool   sentSt     = f_storeSignal(sigSeqCounter, bestStrike, bestPair, bestShock, ceLtpArr.get(bestIdx), peLtpArr.get(bestIdx), confPrc, entryPrc, niftyLtp, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
+                if sentSt
+                    lastWhBarTime := time
     else
         for i = 0 to 15
             int strike = 25000 + i * 100
 
-            bool ceBuySameTime  = (ceFbArr.get(i) == 1)
-            bool ceSellSameTime = (ceFsArr.get(i) == 1)
-            bool peBuySameTime  = (peFbArr.get(i) == 1)
-            bool peSellSameTime = (peFsArr.get(i) == 1)
+            int ceFb = ceFbArr.get(i)
+            int ceFs = ceFsArr.get(i)
+            int peFb = peFbArr.get(i)
+            int peFs = peFsArr.get(i)
+
+            bool ceBuySameTime  = (ceFb >= 1)
+            bool ceSellSameTime = (ceFs >= 1)
+            bool peBuySameTime  = (peFb >= 1)
+            bool peSellSameTime = (peFs >= 1)
 
             bool pairCeBuyPeSell = ceBuySameTime and peSellSameTime
             bool pairPeBuyCeSell = peBuySameTime and ceSellSameTime
@@ -699,32 +876,25 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
             if pairCeBuyPeSell or pairPeBuyCeSell
                 string pairCode = pairCeBuyPeSell ? "CE_BUY+PE_SELL" : "PE_BUY+CE_SELL"
                 if not f_hasSignalKey(time, strike, pairCode) and array.size(sigStrikes) < maxSignals
-                    bool   isCeBuy   = pairCode == "CE_BUY+PE_SELL"
-                    float  confPrc   = isCeBuy ? ceBuyPrcArr.get(i)  : peBuyPrcArr.get(i)
-                    float  buySlVal  = isCeBuy ? ceBuySlArr.get(i)   : peBuySlArr.get(i)
-                    float  buyAtrVal = isCeBuy ? ceBuyAtrArr.get(i)  : peBuyAtrArr.get(i)
-                    float  entryPrc  = f_calcEntryPrice(confPrc, buySlVal, buyAtrVal)
-                    int    xmTs      = isCeBuy ? ceXmTsArr.get(i)    : peXmTsArr.get(i)
-                    float  xmEntry   = isCeBuy ? ceXmEntryArr.get(i) : peXmEntryArr.get(i)
-                    float  xmSl      = isCeBuy ? ceXmSlArr.get(i)    : peXmSlArr.get(i)
-                    float  xmT1      = isCeBuy ? ceXmTp1Arr.get(i)   : peXmTp1Arr.get(i)
-                    float  xmT2      = isCeBuy ? ceXmTp2Arr.get(i)   : peXmTp2Arr.get(i)
-                    float  xmT3      = isCeBuy ? ceXmTp3Arr.get(i)   : peXmTp3Arr.get(i)
-                    bool   didSend   = f_storeSignal(strike, pairCode, ceLtpArr.get(i), peLtpArr.get(i), confPrc, entryPrc, niftyLtp, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
-                    if didSend
-                        firstMatchSent := true
-
-    if sendInvalidWh and isLiveSession and (istMinOfDay == 945) and not firstMatchSent and not invalidSentToday
-        invalidSentToday := true
-        string dateOnly = str.format_time(time, "yyyy-MM-dd", IST_TZ)
-        string tsFull   = str.format_time(time, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
-        string payloadNo =
-             '{"date":"' + dateOnly +
-             '","datetime_ist":"' + tsFull +
-             '","nifty_ltp":' + (na(niftyLtp) ? "null" : str.tostring(niftyLtp, format.mintick)) +
-             ',"strike":null,"ce_symbol":null,"pe_symbol":null,"ce_signal":null,"pe_signal":null,"pair":null,"entry_model":"' + entryModel +
-             '","ce_ltp":null,"pe_ltp":null,"confirmed_price":null,"entry_price":null,"entry_hit_ist":null,"xm_sl":null,"xm_tp1":null,"xm_tp2":null,"xm_tp3":null,"is_valid":"no"}'
-        alert(payloadNo, alert.freq_once_per_bar)
+                    bool   isCeBuy    = pairCode == "CE_BUY+PE_SELL"
+                    bool   holdFail   = pairCeBuyPeSell ? (ceFb == 2 or peFs == 2) : (peFb == 2 or ceFs == 2)
+                    bool   isShock    = inTimeShockWin or holdFail
+                    float  confPrc    = isCeBuy ? ceBuyPrcArr.get(i)  : peBuyPrcArr.get(i)
+                    float  buySlVal   = isCeBuy ? ceBuySlArr.get(i)   : peBuySlArr.get(i)
+                    float  buyAtrVal  = isCeBuy ? ceBuyAtrArr.get(i)  : peBuyAtrArr.get(i)
+                    float  entryPrc   = f_calcEntryPrice(confPrc, buySlVal, buyAtrVal)
+                    int    xmTs       = isCeBuy ? ceXmTsArr.get(i)    : peXmTsArr.get(i)
+                    float  xmEntry    = isCeBuy ? ceXmEntryArr.get(i) : peXmEntryArr.get(i)
+                    float  xmSl       = isCeBuy ? ceXmSlArr.get(i)    : peXmSlArr.get(i)
+                    float  xmT1       = isCeBuy ? ceXmTp1Arr.get(i)   : peXmTp1Arr.get(i)
+                    float  xmT2       = isCeBuy ? ceXmTp2Arr.get(i)   : peXmTp2Arr.get(i)
+                    float  xmT3       = isCeBuy ? ceXmTp3Arr.get(i)   : peXmTp3Arr.get(i)
+                    bool   whEligible = not isShock or sendShockWh
+                    bool   allowWhNow = sendWebhook and isLiveSession and whEligible
+                    sigSeqCounter += 1
+                    bool   sentSt     = f_storeSignal(sigSeqCounter, strike, pairCode, isShock, ceLtpArr.get(i), peLtpArr.get(i), confPrc, entryPrc, niftyLtp, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
+                    if sentSt
+                        lastWhBarTime := time
 
 // ─────────────────────────────────────────────────────────────
 // 4 Tables (each up to 25 data rows + header, 12 cols):
@@ -759,45 +929,48 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
         table.cell(tbl, 8,  0, "XM TPs",      text_color=color.white, bgcolor=color.new(color.green, 0),   text_size=tSize)
         table.cell(tbl, 9,  0, "Spot (N)",    text_color=color.white, bgcolor=color.new(color.maroon, 0),  text_size=tSize)
         table.cell(tbl, 10, 0, "Time (IST)",  text_color=color.white, bgcolor=color.new(color.navy, 0),    text_size=tSize)
-        table.cell(tbl, 11, 0, "Entry Time",    text_color=color.white, bgcolor=color.new(color.olive, 0),   text_size=tSize)
+        table.cell(tbl, 11, 0, "Entry Time",  text_color=color.white, bgcolor=color.new(color.olive, 0),   text_size=tSize)
 
         if countInChunk == 0
             for c = 0 to 11
                 table.cell(tbl, c, 1, c == 1 ? "No signals in block" : "—", text_color=color.gray, bgcolor=color.new(color.black, 20), text_size=tSize)
         else
             for offset = 0 to countInChunk - 1
-                int    idx     = startIdx + offset
-                int    rowNum  = offset + 1
-                color  bg      = offset % 2 == 0 ? color.new(color.black, 20) : color.new(color.gray, 85)
-                int    stk     = array.get(sigStrikes, idx)
-                string pr      = array.get(sigPairs, idx)
-                float  ceVal   = array.get(sigCeLtp, idx)
-                float  peVal   = array.get(sigPeLtp, idx)
-                float  confVal = array.get(sigConfPrice, idx)
-                float  entrVal = array.get(sigEntryPrice, idx)
+                int    idx       = startIdx + offset
+                int    rowNum    = offset + 1
+                bool   isShock   = array.get(sigIsShock, idx)
+                color  baseBg    = offset % 2 == 0 ? color.new(color.black, 20) : color.new(color.gray, 85)
+                color  bg        = isShock ? color.new(color.orange, 68) : baseBg
+                int    stk       = array.get(sigStrikes, idx)
+                string pr        = array.get(sigPairs, idx)
+                string prLabel   = isShock ? pr + " [SHK]" : pr
+                float  ceVal     = array.get(sigCeLtp, idx)
+                float  peVal     = array.get(sigPeLtp, idx)
+                float  confVal   = array.get(sigConfPrice, idx)
+                float  entrVal   = array.get(sigEntryPrice, idx)
                 float  xEntryVal = array.get(sigXmEntry, idx)
-                float  xSlVal  = array.get(sigXmSl, idx)
-                float  xT1Val  = array.get(sigXmTp1, idx)
-                float  xT2Val  = array.get(sigXmTp2, idx)
-                float  xT3Val  = array.get(sigXmTp3, idx)
-                float  spotVal = array.get(sigNiftyLtp, idx)
-                string tIst    = array.get(sigTimesIst, idx)
-                string hitIst  = array.get(sigEntryHitIst, idx)
-                color  pairBg  = pr == "CE_BUY+PE_SELL" ? color.new(color.green, 65) : color.new(color.red, 65)
-                color  hitBg   = hitIst != "—" ? color.new(color.teal, 60) : bg
-                string tpStr   = f_numText(xT1Val) + " / " + f_numText(xT2Val) + " / " + f_numText(xT3Val)
+                float  xSlVal    = array.get(sigXmSl, idx)
+                float  xT1Val    = array.get(sigXmTp1, idx)
+                float  xT2Val    = array.get(sigXmTp2, idx)
+                float  xT3Val    = array.get(sigXmTp3, idx)
+                float  spotVal   = array.get(sigNiftyLtp, idx)
+                string tIst      = array.get(sigTimesIst, idx)
+                string hitIst    = array.get(sigEntryHitIst, idx)
+                color  pairBg    = isShock ? color.new(color.maroon, 25) : (pr == "CE_BUY+PE_SELL" ? color.new(color.green, 65) : color.new(color.red, 65))
+                color  hitBg     = hitIst != "—" ? color.new(color.teal, 60) : bg
+                string tpStr     = f_numText(xT1Val) + " / " + f_numText(xT2Val) + " / " + f_numText(xT3Val)
 
-                table.cell(tbl, 0,  rowNum, str.tostring(idx + 1), text_color=color.silver, bgcolor=bg,     text_size=tSize, text_halign=text.align_center)
+                table.cell(tbl, 0,  rowNum, str.tostring(idx + 1), text_color=isShock ? color.orange : color.silver, bgcolor=bg,     text_size=tSize, text_halign=text.align_center)
                 table.cell(tbl, 1,  rowNum, str.tostring(stk),     text_color=color.white,  bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 2,  rowNum, pr,                      text_color=color.white,  bgcolor=pairBg, text_size=tSize, text_halign=text.align_center)
+                table.cell(tbl, 2,  rowNum, prLabel,                 text_color=color.white,  bgcolor=pairBg, text_size=tSize, text_halign=text.align_center)
                 table.cell(tbl, 3,  rowNum, f_numText(ceVal) + " / " + f_numText(peVal), text_color=color.yellow, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
                 table.cell(tbl, 4,  rowNum, f_numText(confVal),    text_color=color.lime,   bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
                 table.cell(tbl, 5,  rowNum, f_numText(entrVal),    text_color=color.orange, bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 6,  rowNum, f_numText(xEntryVal), text_color=color.orange, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 6,  rowNum, f_numText(xEntryVal),  text_color=color.orange, bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
                 table.cell(tbl, 7,  rowNum, f_numText(xSlVal),     text_color=color.red,    bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
                 table.cell(tbl, 8,  rowNum, tpStr,                   text_color=color.lime,   bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
                 table.cell(tbl, 9,  rowNum, f_numText(spotVal),    text_color=color.silver, bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 10, rowNum, tIst,                    text_color=color.aqua,   bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 10, rowNum, tIst,                    text_color=isShock ? color.orange : color.aqua, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
                 table.cell(tbl, 11, rowNum, hitIst,                  text_color=color.white,  bgcolor=hitBg,  text_size=tSize, text_halign=text.align_right)
 
 if barstate.islast
