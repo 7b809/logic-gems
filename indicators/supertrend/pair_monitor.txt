@@ -505,6 +505,9 @@ var float[]  sigEntryPrice   = array.new_float()
 var float[]  sigExitTarget   = array.new_float()
 var bool[]   sigExitSent     = array.new_bool()
 var bool[]   sigExitPending  = array.new_bool()
+var string[] sigTargetMet    = array.new_string()
+var string[] sigTargetDetail = array.new_string()
+var bool[]   sigTargetMetLk  = array.new_bool()
 var float[]  sigNiftyLtp     = array.new_float()
 var string[] sigEntryHitIst  = array.new_string()
 var float[]  sigPrevLegLtp   = array.new_float()
@@ -536,6 +539,9 @@ if na(curSessionYmd) or activeYmd != curSessionYmd
     array.clear(sigExitTarget)
     array.clear(sigExitSent)
     array.clear(sigExitPending)
+    array.clear(sigTargetMet)
+    array.clear(sigTargetDetail)
+    array.clear(sigTargetMetLk)
     array.clear(sigNiftyLtp)
     array.clear(sigEntryHitIst)
     array.clear(sigPrevLegLtp)
@@ -664,32 +670,35 @@ f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, float cL
     bool   xmMatchNow = not na(xmTs) and (xmTs >= time)
     bool   sentSt     = false
 
-    array.push(sigBarTimes,    time)
-    array.push(sigTagId,       tagId)
-    array.push(sigEventKey,    eventKey)
-    array.push(sigStrikes,     strike)
-    array.push(sigPairs,       pairCode)
-    array.push(sigIsShock,     isShockRow)
-    array.push(sigTimesIst,    tsIst)
-    array.push(sigCeLtp,       cLtp)
-    array.push(sigPeLtp,       pLtp)
-    array.push(sigConfPrice,   confPrc)
-    array.push(sigEntryPrice,  entryPrc)
-    array.push(sigExitTarget,  exitTgt)
-    array.push(sigExitSent,    false)
-    array.push(sigExitPending, false)
-    array.push(sigNiftyLtp,    spotLtp)
-    array.push(sigEntryHitIst, initHitIst)
-    array.push(sigPrevLegLtp,  buyLegLtp)
-    array.push(sigXmLocked,    xmMatchNow)
-    array.push(sigXmSent,      false)
-    array.push(sigLastXmTs,    xmMatchNow ? xmTs : na)
-    array.push(sigXmPendingWh, false)
-    array.push(sigXmEntry,     xmMatchNow ? xmEntry : na)
-    array.push(sigXmSl,        xmMatchNow ? xmSl  : na)
-    array.push(sigXmTp1,       xmMatchNow ? xmTp1 : na)
-    array.push(sigXmTp2,       xmMatchNow ? xmTp2 : na)
-    array.push(sigXmTp3,       xmMatchNow ? xmTp3 : na)
+    array.push(sigBarTimes,     time)
+    array.push(sigTagId,        tagId)
+    array.push(sigEventKey,     eventKey)
+    array.push(sigStrikes,      strike)
+    array.push(sigPairs,        pairCode)
+    array.push(sigIsShock,      isShockRow)
+    array.push(sigTimesIst,     tsIst)
+    array.push(sigCeLtp,        cLtp)
+    array.push(sigPeLtp,        pLtp)
+    array.push(sigConfPrice,    confPrc)
+    array.push(sigEntryPrice,   entryPrc)
+    array.push(sigExitTarget,   exitTgt)
+    array.push(sigExitSent,     false)
+    array.push(sigExitPending,  false)
+    array.push(sigTargetMet,    "no/--")
+    array.push(sigTargetDetail, "no/--")
+    array.push(sigTargetMetLk,  false)
+    array.push(sigNiftyLtp,     spotLtp)
+    array.push(sigEntryHitIst,  initHitIst)
+    array.push(sigPrevLegLtp,   buyLegLtp)
+    array.push(sigXmLocked,     xmMatchNow)
+    array.push(sigXmSent,       false)
+    array.push(sigLastXmTs,     xmMatchNow ? xmTs : na)
+    array.push(sigXmPendingWh,  false)
+    array.push(sigXmEntry,      xmMatchNow ? xmEntry : na)
+    array.push(sigXmSl,         xmMatchNow ? xmSl  : na)
+    array.push(sigXmTp1,        xmMatchNow ? xmTp1 : na)
+    array.push(sigXmTp2,        xmMatchNow ? xmTp2 : na)
+    array.push(sigXmTp3,        xmMatchNow ? xmTp3 : na)
 
     if canSendWebhook
         sentSt := f_sendSupertrendWebhook(tagId, eventKey, strike, pairCode, isShockRow, cLtp, pLtp, confPrc, entryPrc, spotLtp)
@@ -717,6 +726,7 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
             float  exitTgt  = array.get(sigExitTarget, k)
             bool   exitSent = array.get(sigExitSent, k)
             bool   exitPend = array.get(sigExitPending, k)
+            bool   tgtLk    = array.get(sigTargetMetLk, k)
             float  prevLtp  = array.get(sigPrevLegLtp, k)
             int    sIdx     = f_strikeIdx(stk)
             float  curLtp   = sIdx >= 0 ? (isCeBuy ? ceLtpArr.get(sIdx) : peLtpArr.get(sIdx)) : na
@@ -787,6 +797,12 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
             // 3) Internal Exit Target Monitor (<=120: +40, >120 & <=200: +50, >200: +60)
             if not exitSent and not na(exitTgt) and time > sigTs
                 bool hitTargetNow = not na(curLtp) and curLtp >= exitTgt
+                string detailStr  = "yes/" + f_intStr(entryP) + "-" + f_intStr(exitTgt) + "/" + tsIst
+                if hitTargetNow and not tgtLk
+                    array.set(sigTargetMet,    k, "yes/" + tsIst)
+                    array.set(sigTargetDetail, k, detailStr)
+                    array.set(sigTargetMetLk,  k, true)
+                    tgtLk := true
                 if hitTargetNow or exitPend
                     if whAllowed
                         if na(lastWhBarTime) or time > lastWhBarTime
@@ -795,6 +811,10 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                                 lastWhBarTime := time
                                 array.set(sigExitSent,    k, true)
                                 array.set(sigExitPending, k, false)
+                                if not tgtLk
+                                    array.set(sigTargetMet,    k, "yes/" + tsIst)
+                                    array.set(sigTargetDetail, k, detailStr)
+                                    array.set(sigTargetMetLk,  k, true)
                         else
                             array.set(sigExitPending, k, true)
 
@@ -897,19 +917,19 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                         lastWhBarTime := time
 
 // ─────────────────────────────────────────────────────────────
-// 4 Tables (each up to 25 data rows + header, 12 cols):
+// 4 Tables (each up to 25 data rows + header, 14 cols):
 //   tbl1 -> bottom_left
 //   tbl2 -> bottom_center
 //   tbl3 -> bottom_right  (primary slot; starts here when < 25 rows)
 //   tbl4 -> top_right     (overflow slot)
 // ─────────────────────────────────────────────────────────────
-var table tbl1 = table.new(position.bottom_left,   12, 26, bgcolor=color.new(color.black, 15), frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
-var table tbl2 = table.new(position.bottom_center, 12, 26, bgcolor=color.new(color.black, 15), frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
-var table tbl3 = table.new(position.bottom_right,  12, 26, bgcolor=color.new(color.black, 15), frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
-var table tbl4 = table.new(position.top_right,     12, 26, bgcolor=color.new(color.black, 15), frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl1 = table.new(position.bottom_left,   14, 26, bgcolor=color.new(color.black, 15), frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl2 = table.new(position.bottom_center, 14, 26, bgcolor=color.new(color.black, 15), frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl3 = table.new(position.bottom_right,  14, 26, bgcolor=color.new(color.black, 15), frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl4 = table.new(position.top_right,     14, 26, bgcolor=color.new(color.black, 15), frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 
 f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, string tSize, string hdrMeta, bool forceEmpty) =>
-    table.clear(tbl, 0, 0, 11, 25)
+    table.clear(tbl, 0, 0, 13, 25)
     int totalStored  = math.min(array.size(sigStrikes), maxSignals)
     int countInChunk = (not forceEmpty and startIdx < totalStored) ? math.min(endIdx, totalStored) - startIdx : 0
     int maxAllowed   = math.min(capRows, 25)
@@ -918,21 +938,23 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
         na
     else
         string title = "P" + str.tostring(chunkIdx) + " (" + str.tostring(startIdx + 1) + "-" + str.tostring(startIdx + maxAllowed) + ")" + hdrMeta
-        table.cell(tbl, 0,  0, "#",           text_color=color.white, bgcolor=color.new(color.blue, 0),    text_size=tSize)
-        table.cell(tbl, 1,  0, title,         text_color=color.white, bgcolor=color.new(color.blue, 15),   text_size=tSize)
-        table.cell(tbl, 2,  0, "Pair",        text_color=color.white, bgcolor=color.new(color.purple, 0),  text_size=tSize)
-        table.cell(tbl, 3,  0, "CE / PE",     text_color=color.white, bgcolor=color.new(color.teal, 0),    text_size=tSize)
-        table.cell(tbl, 4,  0, "Conf Price",  text_color=color.white, bgcolor=color.new(color.green, 25),   text_size=tSize)
-        table.cell(tbl, 5,  0, "Entry Price", text_color=color.white, bgcolor=color.new(color.orange, 25),  text_size=tSize)
-        table.cell(tbl, 6,  0, "XM Entry",    text_color=color.white, bgcolor=color.new(color.orange, 15), text_size=tSize)
-        table.cell(tbl, 7,  0, "XM SL",       text_color=color.white, bgcolor=color.new(color.red, 25),     text_size=tSize)
-        table.cell(tbl, 8,  0, "XM TPs",      text_color=color.white, bgcolor=color.new(color.green, 0),   text_size=tSize)
-        table.cell(tbl, 9,  0, "Spot (N)",    text_color=color.white, bgcolor=color.new(color.maroon, 0),  text_size=tSize)
-        table.cell(tbl, 10, 0, "Time (IST)",  text_color=color.white, bgcolor=color.new(color.navy, 0),    text_size=tSize)
-        table.cell(tbl, 11, 0, "Entry Time",  text_color=color.white, bgcolor=color.new(color.olive, 0),   text_size=tSize)
+        table.cell(tbl, 0,  0, "#",             text_color=color.white, bgcolor=color.new(color.blue, 0),    text_size=tSize)
+        table.cell(tbl, 1,  0, title,           text_color=color.white, bgcolor=color.new(color.blue, 15),   text_size=tSize)
+        table.cell(tbl, 2,  0, "Pair",          text_color=color.white, bgcolor=color.new(color.purple, 0),  text_size=tSize)
+        table.cell(tbl, 3,  0, "CE / PE",       text_color=color.white, bgcolor=color.new(color.teal, 0),    text_size=tSize)
+        table.cell(tbl, 4,  0, "Conf Price",    text_color=color.white, bgcolor=color.new(color.green, 25),   text_size=tSize)
+        table.cell(tbl, 5,  0, "Entry Price",   text_color=color.white, bgcolor=color.new(color.orange, 25),  text_size=tSize)
+        table.cell(tbl, 6,  0, "XM Entry",      text_color=color.white, bgcolor=color.new(color.orange, 15), text_size=tSize)
+        table.cell(tbl, 7,  0, "XM SL",         text_color=color.white, bgcolor=color.new(color.red, 25),     text_size=tSize)
+        table.cell(tbl, 8,  0, "XM TPs",        text_color=color.white, bgcolor=color.new(color.green, 0),   text_size=tSize)
+        table.cell(tbl, 9,  0, "Spot (N)",      text_color=color.white, bgcolor=color.new(color.maroon, 0),  text_size=tSize)
+        table.cell(tbl, 10, 0, "Time (IST)",    text_color=color.white, bgcolor=color.new(color.navy, 0),    text_size=tSize)
+        table.cell(tbl, 11, 0, "Entry Time",    text_color=color.white, bgcolor=color.new(color.olive, 0),   text_size=tSize)
+        table.cell(tbl, 12, 0, "Target Met",    text_color=color.white, bgcolor=color.new(color.teal, 25),   text_size=tSize)
+        table.cell(tbl, 13, 0, "Target Detail", text_color=color.white, bgcolor=color.new(color.navy, 25),   text_size=tSize)
 
         if countInChunk == 0
-            for c = 0 to 11
+            for c = 0 to 13
                 table.cell(tbl, c, 1, c == 1 ? "No signals in block" : "—", text_color=color.gray, bgcolor=color.new(color.black, 20), text_size=tSize)
         else
             for offset = 0 to countInChunk - 1
@@ -956,22 +978,28 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
                 float  spotVal   = array.get(sigNiftyLtp, idx)
                 string tIst      = array.get(sigTimesIst, idx)
                 string hitIst    = array.get(sigEntryHitIst, idx)
+                string tgtMet    = array.get(sigTargetMet, idx)
+                string tgtDet    = array.get(sigTargetDetail, idx)
+                bool   isTgtMet  = str.startswith(tgtMet, "yes/")
                 color  pairBg    = isShock ? color.new(color.maroon, 25) : (pr == "CE_BUY+PE_SELL" ? color.new(color.green, 65) : color.new(color.red, 65))
                 color  hitBg     = hitIst != "—" ? color.new(color.teal, 60) : bg
+                color  tgtMetBg  = isTgtMet ? color.new(color.green, 55) : bg
                 string tpStr     = f_numText(xT1Val) + " / " + f_numText(xT2Val) + " / " + f_numText(xT3Val)
 
-                table.cell(tbl, 0,  rowNum, str.tostring(idx + 1), text_color=isShock ? color.orange : color.silver, bgcolor=bg,     text_size=tSize, text_halign=text.align_center)
-                table.cell(tbl, 1,  rowNum, str.tostring(stk),     text_color=color.white,  bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 2,  rowNum, prLabel,                 text_color=color.white,  bgcolor=pairBg, text_size=tSize, text_halign=text.align_center)
+                table.cell(tbl, 0,  rowNum, str.tostring(idx + 1), text_color=isShock ? color.orange : color.silver, bgcolor=bg,       text_size=tSize, text_halign=text.align_center)
+                table.cell(tbl, 1,  rowNum, str.tostring(stk),     text_color=color.white,  bgcolor=bg,       text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 2,  rowNum, prLabel,                 text_color=color.white,  bgcolor=pairBg,   text_size=tSize, text_halign=text.align_center)
                 table.cell(tbl, 3,  rowNum, f_numText(ceVal) + " / " + f_numText(peVal), text_color=color.yellow, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 4,  rowNum, f_numText(confVal),    text_color=color.lime,   bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 5,  rowNum, f_numText(entrVal),    text_color=color.orange, bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 6,  rowNum, f_numText(xEntryVal),  text_color=color.orange, bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 7,  rowNum, f_numText(xSlVal),     text_color=color.red,    bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 8,  rowNum, tpStr,                   text_color=color.lime,   bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 9,  rowNum, f_numText(spotVal),    text_color=color.silver, bgcolor=bg,     text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 4,  rowNum, f_numText(confVal),    text_color=color.lime,   bgcolor=bg,       text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 5,  rowNum, f_numText(entrVal),    text_color=color.orange, bgcolor=bg,       text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 6,  rowNum, f_numText(xEntryVal),  text_color=color.orange, bgcolor=bg,       text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 7,  rowNum, f_numText(xSlVal),     text_color=color.red,    bgcolor=bg,       text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 8,  rowNum, tpStr,                   text_color=color.lime,   bgcolor=bg,       text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 9,  rowNum, f_numText(spotVal),    text_color=color.silver, bgcolor=bg,       text_size=tSize, text_halign=text.align_right)
                 table.cell(tbl, 10, rowNum, tIst,                    text_color=isShock ? color.orange : color.aqua, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 11, rowNum, hitIst,                  text_color=color.white,  bgcolor=hitBg,  text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 11, rowNum, hitIst,                  text_color=color.white,  bgcolor=hitBg,    text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 12, rowNum, tgtMet,                  text_color=isTgtMet ? color.lime : color.silver, bgcolor=tgtMetBg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 13, rowNum, tgtDet,                  text_color=isTgtMet ? color.aqua : color.silver, bgcolor=tgtMetBg, text_size=tSize, text_halign=text.align_right)
 
 if barstate.islast
     string tSize       = f_txtSize(tblSizeOpt)
