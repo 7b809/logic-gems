@@ -1,0 +1,439 @@
+//@version=5
+indicator("Strike Isolation", overlay=true)
+
+// ─────────────────────────────────────────────────────────────
+// Expiry is hardcoded as 261222 in all symbols below.
+// Change 261222 in the 32 request.security() symbols to use
+// a different expiry.
+// ─────────────────────────────────────────────────────────────
+
+grpSt      = "Supertrend (Reference Signal Logic)"
+Periods    = input.int(10, "ATR Period", minval=1, group=grpSt)
+srcStr     = input.string("hl2", "Source", options=["hl2", "close", "hlc3", "ohlc4"], group=grpSt)
+Multiplier = input.float(3.0, "ATR Multiplier", step=0.1, minval=0.1, group=grpSt)
+changeATR  = input.bool(true, "Change ATR Calculation Method?", group=grpSt)
+
+grpSl     = "Stop-Loss"
+slMode    = input.string("ATR", "SL Mode", options=["ATR", "Percent", "Fixed Ticks", "Supertrend Line"], group=grpSl)
+slAtrMult = input.float(1.5, "SL ATR Multiplier", minval=0.1, step=0.1, group=grpSl)
+slPct     = input.float(1.0, "SL Percent (%)", minval=0.01, step=0.1, group=grpSl)
+slTicks   = input.int(50, "SL Fixed Ticks", minval=1, group=grpSl)
+
+grpMatch      = "Daily 09:00-15:45 IST Webhook & Match Logic"
+enableMatch   = input.bool(true, "Enable Daily Paired Signal Check", group=grpMatch)
+oppLookback   = input.int(2, "Opposite Signal Lookback Bars (e.g. 2 = prev/curr bar)", minval=1, maxval=10, group=grpMatch)
+requireConf   = input.bool(true, "Require Confirmed Bar for Webhook Trigger", group=grpMatch)
+sendInvalidWh = input.bool(false, "Send Webhook With is_valid='no' When No Pair Found", group=grpMatch)
+
+grpTbl      = "Table Display"
+showSlCol   = input.bool(true, "Show SL Columns", group=grpTbl)
+showSigTime = input.bool(true, "Show Signal Timestamp (IST)", group=grpTbl)
+showSecTime = input.bool(false, "Include Seconds in Timestamp", group=grpTbl)
+showPrevTbl = input.bool(true, "Show Past-Day Matched Strikes Table (Until 09:15 IST)", group=grpTbl)
+prevMaxRows = input.int(5, "Past-Day First Happened Rows", minval=1, maxval=50, group=grpTbl)
+forceShowPr = input.bool(true, "Always Show Past-Day Table (Ignore 09:15 Cutoff)", group=grpTbl)
+
+string IST_TZ = "Asia/Kolkata"
+
+// ─────────────────────────────────────────────────────────────
+// Reference Supertrend Signal & Stop-Loss calculation
+// Returns tuple:
+// [ltp, trend, flipBuy, flipSell, buyNow, sellNow, stopLoss, sigTime]
+// ─────────────────────────────────────────────────────────────
+f_srcVal(string s) =>
+    s == "close" ? close : s == "hlc3" ? hlc3 : s == "ohlc4" ? ohlc4 : hl2
+
+f_calcRefStopLoss(int trend, float sigPrice, float atrVal, float stLineVal, string mode, float atrM, float pct, int ticks) =>
+    float sl = na
+    if not na(sigPrice) and (trend == 1 or trend == -1)
+        if trend == 1
+            sl :=
+                 mode == "ATR"             ? sigPrice - atrM * nz(atrVal, 0.0) :
+                 mode == "Percent"         ? sigPrice * (1.0 - pct / 100.0) :
+                 mode == "Fixed Ticks"     ? sigPrice - syminfo.mintick * ticks :
+                 mode == "Supertrend Line" ? nz(stLineVal, sigPrice - atrM * nz(atrVal, 0.0)) :
+                 sigPrice - atrM * nz(atrVal, 0.0)
+        else
+            sl :=
+                 mode == "ATR"             ? sigPrice + atrM * nz(atrVal, 0.0) :
+                 mode == "Percent"         ? sigPrice * (1.0 + pct / 100.0) :
+                 mode == "Fixed Ticks"     ? sigPrice + syminfo.mintick * ticks :
+                 mode == "Supertrend Line" ? nz(stLineVal, sigPrice + atrM * nz(atrVal, 0.0)) :
+                 sigPrice + atrM * nz(atrVal, 0.0)
+    sl
+
+f_calcRefSupertrend(int per, string sOpt, float mult, bool chgAtr, string mode, float atrM, float pct, int ticks) =>
+    float sNow  = f_srcVal(sOpt)
+    float trNow = na(close[1]) ? (high - low) : math.max(high - low, math.max(math.abs(high - close[1]), math.abs(low - close[1])))
+    float aNow  = chgAtr ? ta.atr(per) : ta.sma(trNow, per)
+
+    var float upBand      = na
+    var float dnBand      = na
+    var int   trDir       = 0
+    var float prevC       = na
+    var int   lastSigTime = na
+
+    float upRaw  = sNow - (mult * aNow)
+    float dnRaw  = sNow + (mult * aNow)
+
+    float upPrev = nz(upBand, upRaw)
+    float dnPrev = nz(dnBand, dnRaw)
+
+    float upNow  = na(prevC) ? upRaw : (prevC > upPrev ? math.max(upRaw, upPrev) : upRaw)
+    float dnNow  = na(prevC) ? dnRaw : (prevC < dnPrev ? math.min(dnRaw, dnPrev) : dnRaw)
+
+    int prevTrend = trDir == 0 ? 1 : trDir
+    int newTrend  = prevTrend == -1 and sNow > dnPrev ? 1 : prevTrend == 1 and sNow < upPrev ? -1 : prevTrend
+
+    bool flipBuy  = prevTrend == -1 and newTrend == 1
+    bool flipSell = prevTrend == 1  and newTrend == -1
+
+    if flipBuy or flipSell
+        lastSigTime := time
+
+    upBand := upNow
+    dnBand := dnNow
+    trDir  := newTrend
+    prevC  := close
+
+    bool isLiveBar = (time == timenow) or barstate.isrealtime
+    bool isConf    = barstate.isconfirmed
+    bool buyNow    = flipBuy and isLiveBar and isConf
+    bool sellNow   = flipSell and isLiveBar and isConf
+
+    float stLineVal = newTrend == 1 ? upNow : dnNow
+    float stopLoss  = f_calcRefStopLoss(newTrend, close, aNow, stLineVal, mode, atrM, pct, ticks)
+
+    [close, newTrend, flipBuy ? 1 : 0, flipSell ? 1 : 0, buyNow ? 1 : 0, sellNow ? 1 : 0, stopLoss, lastSigTime]
+
+getStrikeData(simple string sym) =>
+    request.security(
+         sym,
+         timeframe.period,
+         f_calcRefSupertrend(Periods, srcStr, Multiplier, changeATR, slMode, slAtrMult, slPct, slTicks),
+         gaps = barmerge.gaps_off,
+         lookahead = barmerge.lookahead_off,
+         ignore_invalid_symbol = true
+     )
+
+// ─────────────────────────────────────────────────────────────
+// Fetch 16 CE strikes and 16 PE strikes (25000 to 26500)
+// ─────────────────────────────────────────────────────────────
+[ce00_ltp, ce00_tr, ce00_fb, ce00_fs, ce00_bn, ce00_sn, ce00_sl, ce00_ts] = getStrikeData("NSE:NIFTY261222C25000")
+[ce01_ltp, ce01_tr, ce01_fb, ce01_fs, ce01_bn, ce01_sn, ce01_sl, ce01_ts] = getStrikeData("NSE:NIFTY261222C25100")
+[ce02_ltp, ce02_tr, ce02_fb, ce02_fs, ce02_bn, ce02_sn, ce02_sl, ce02_ts] = getStrikeData("NSE:NIFTY261222C25200")
+[ce03_ltp, ce03_tr, ce03_fb, ce03_fs, ce03_bn, ce03_sn, ce03_sl, ce03_ts] = getStrikeData("NSE:NIFTY261222C25300")
+[ce04_ltp, ce04_tr, ce04_fb, ce04_fs, ce04_bn, ce04_sn, ce04_sl, ce04_ts] = getStrikeData("NSE:NIFTY261222C25400")
+[ce05_ltp, ce05_tr, ce05_fb, ce05_fs, ce05_bn, ce05_sn, ce05_sl, ce05_ts] = getStrikeData("NSE:NIFTY261222C25500")
+[ce06_ltp, ce06_tr, ce06_fb, ce06_fs, ce06_bn, ce06_sn, ce06_sl, ce06_ts] = getStrikeData("NSE:NIFTY261222C25600")
+[ce07_ltp, ce07_tr, ce07_fb, ce07_fs, ce07_bn, ce07_sn, ce07_sl, ce07_ts] = getStrikeData("NSE:NIFTY261222C25700")
+[ce08_ltp, ce08_tr, ce08_fb, ce08_fs, ce08_bn, ce08_sn, ce08_sl, ce08_ts] = getStrikeData("NSE:NIFTY261222C25800")
+[ce09_ltp, ce09_tr, ce09_fb, ce09_fs, ce09_bn, ce09_sn, ce09_sl, ce09_ts] = getStrikeData("NSE:NIFTY261222C25900")
+[ce10_ltp, ce10_tr, ce10_fb, ce10_fs, ce10_bn, ce10_sn, ce10_sl, ce10_ts] = getStrikeData("NSE:NIFTY261222C26000")
+[ce11_ltp, ce11_tr, ce11_fb, ce11_fs, ce11_bn, ce11_sn, ce11_sl, ce11_ts] = getStrikeData("NSE:NIFTY261222C26100")
+[ce12_ltp, ce12_tr, ce12_fb, ce12_fs, ce12_bn, ce12_sn, ce12_sl, ce12_ts] = getStrikeData("NSE:NIFTY261222C26200")
+[ce13_ltp, ce13_tr, ce13_fb, ce13_fs, ce13_bn, ce13_sn, ce13_sl, ce13_ts] = getStrikeData("NSE:NIFTY261222C26300")
+[ce14_ltp, ce14_tr, ce14_fb, ce14_fs, ce14_bn, ce14_sn, ce14_sl, ce14_ts] = getStrikeData("NSE:NIFTY261222C26400")
+[ce15_ltp, ce15_tr, ce15_fb, ce15_fs, ce15_bn, ce15_sn, ce15_sl, ce15_ts] = getStrikeData("NSE:NIFTY261222C26500")
+
+[pe00_ltp, pe00_tr, pe00_fb, pe00_fs, pe00_bn, pe00_sn, pe00_sl, pe00_ts] = getStrikeData("NSE:NIFTY261222P25000")
+[pe01_ltp, pe01_tr, pe01_fb, pe01_fs, pe01_bn, pe01_sn, pe01_sl, pe01_ts] = getStrikeData("NSE:NIFTY261222P25100")
+[pe02_ltp, pe02_tr, pe02_fb, pe02_fs, pe02_bn, pe02_sn, pe02_sl, pe02_ts] = getStrikeData("NSE:NIFTY261222P25200")
+[pe03_ltp, pe03_tr, pe03_fb, pe03_fs, pe03_bn, pe03_sn, pe03_sl, pe03_ts] = getStrikeData("NSE:NIFTY261222P25300")
+[pe04_ltp, pe04_tr, pe04_fb, pe04_fs, pe04_bn, pe04_sn, pe04_sl, pe04_ts] = getStrikeData("NSE:NIFTY261222P25400")
+[pe05_ltp, pe05_tr, pe05_fb, pe05_fs, pe05_bn, pe05_sn, pe05_sl, pe05_ts] = getStrikeData("NSE:NIFTY261222P25500")
+[pe06_ltp, pe06_tr, pe06_fb, pe06_fs, pe06_bn, pe06_sn, pe06_sl, pe06_ts] = getStrikeData("NSE:NIFTY261222P25600")
+[pe07_ltp, pe07_tr, pe07_fb, pe07_fs, pe07_bn, pe07_sn, pe07_sl, pe07_ts] = getStrikeData("NSE:NIFTY261222P25700")
+[pe08_ltp, pe08_tr, pe08_fb, pe08_fs, pe08_bn, pe08_sn, pe08_sl, pe08_ts] = getStrikeData("NSE:NIFTY261222P25800")
+[pe09_ltp, pe09_tr, pe09_fb, pe09_fs, pe09_bn, pe09_sn, pe09_sl, pe09_ts] = getStrikeData("NSE:NIFTY261222P25900")
+[pe10_ltp, pe10_tr, pe10_fb, pe10_fs, pe10_bn, pe10_sn, pe10_sl, pe10_ts] = getStrikeData("NSE:NIFTY261222P26000")
+[pe11_ltp, pe11_tr, pe11_fb, pe11_fs, pe11_bn, pe11_sn, pe11_sl, pe11_ts] = getStrikeData("NSE:NIFTY261222P26100")
+[pe12_ltp, pe12_tr, pe12_fb, pe12_fs, pe12_bn, pe12_sn, pe12_sl, pe12_ts] = getStrikeData("NSE:NIFTY261222P26200")
+[pe13_ltp, pe13_tr, pe13_fb, pe13_fs, pe13_bn, pe13_sn, pe13_sl, pe13_ts] = getStrikeData("NSE:NIFTY261222P26300")
+[pe14_ltp, pe14_tr, pe14_fb, pe14_fs, pe14_bn, pe14_sn, pe14_sl, pe14_ts] = getStrikeData("NSE:NIFTY261222P26400")
+[pe15_ltp, pe15_tr, pe15_fb, pe15_fs, pe15_bn, pe15_sn, pe15_sl, pe15_ts] = getStrikeData("NSE:NIFTY261222P26500")
+
+ceLtpArr = array.from(ce00_ltp, ce01_ltp, ce02_ltp, ce03_ltp, ce04_ltp, ce05_ltp, ce06_ltp, ce07_ltp, ce08_ltp, ce09_ltp, ce10_ltp, ce11_ltp, ce12_ltp, ce13_ltp, ce14_ltp, ce15_ltp)
+ceTrArr  = array.from(ce00_tr,  ce01_tr,  ce02_tr,  ce03_tr,  ce04_tr,  ce05_tr,  ce06_tr,  ce07_tr,  ce08_tr,  ce09_tr,  ce10_tr,  ce11_tr,  ce12_tr,  ce13_tr,  ce14_tr,  ce15_tr)
+ceFbArr  = array.from(ce00_fb,  ce01_fb,  ce02_fb,  ce03_fb,  ce04_fb,  ce05_fb,  ce06_fb,  ce07_fb,  ce08_fb,  ce09_fb,  ce10_fb,  ce11_fb,  ce12_fb,  ce13_fb,  ce14_fb,  ce15_fb)
+ceFsArr  = array.from(ce00_fs,  ce01_fs,  ce02_fs,  ce03_fs,  ce04_fs,  ce05_fs,  ce06_fs,  ce07_fs,  ce08_fs,  ce09_fs,  ce10_fs,  ce11_fs,  ce12_fs,  ce13_fs,  ce14_fs,  ce15_fs)
+ceBnArr  = array.from(ce00_bn,  ce01_bn,  ce02_bn,  ce03_bn,  ce04_bn,  ce05_bn,  ce06_bn,  ce07_bn,  ce08_bn,  ce09_bn,  ce10_bn,  ce11_bn,  ce12_bn,  ce13_bn,  ce14_bn,  ce15_bn)
+ceSnArr  = array.from(ce00_sn,  ce01_sn,  ce02_sn,  ce03_sn,  ce04_sn,  ce05_sn,  ce06_sn,  ce07_sn,  ce08_sn,  ce09_sn,  ce10_sn,  ce11_sn,  ce12_sn,  ce13_sn,  ce14_sn,  ce15_sn)
+ceSlArr  = array.from(ce00_sl,  ce01_sl,  ce02_sl,  ce03_sl,  ce04_sl,  ce05_sl,  ce06_sl,  ce07_sl,  ce08_sl,  ce09_sl,  ce10_sl,  ce11_sl,  ce12_sl,  ce13_sl,  ce14_sl,  ce15_sl)
+ceTsArr  = array.from(ce00_ts,  ce01_ts,  ce02_ts,  ce03_ts,  ce04_ts,  ce05_ts,  ce06_ts,  ce07_ts,  ce08_ts,  ce09_ts,  ce10_ts,  ce11_ts,  ce12_ts,  ce13_ts,  ce14_ts,  ce15_ts)
+
+peLtpArr = array.from(pe00_ltp, pe01_ltp, pe02_ltp, pe03_ltp, pe04_ltp, pe05_ltp, pe06_ltp, pe07_ltp, pe08_ltp, pe09_ltp, pe10_ltp, pe11_ltp, pe12_ltp, pe13_ltp, pe14_ltp, pe15_ltp)
+peTrArr  = array.from(pe00_tr,  pe01_tr,  pe02_tr,  pe03_tr,  pe04_tr,  pe05_tr,  pe06_tr,  pe07_tr,  pe08_tr,  pe09_tr,  pe10_tr,  pe11_tr,  pe12_tr,  pe13_tr,  pe14_tr,  pe15_tr)
+peFbArr  = array.from(pe00_fb,  pe01_fb,  pe02_fb,  pe03_fb,  pe04_fb,  pe05_fb,  pe06_fb,  pe07_fb,  pe08_fb,  pe09_fb,  pe10_fb,  pe11_fb,  pe12_fb,  pe13_fb,  pe14_fb,  pe15_fb)
+peFsArr  = array.from(pe00_fs,  pe01_fs,  pe02_fs,  pe03_fs,  pe04_fs,  pe05_fs,  pe06_fs,  pe07_fs,  pe08_fs,  pe09_fs,  pe10_fs,  pe11_fs,  pe12_fs,  pe13_fs,  pe14_fs,  pe15_fs)
+peBnArr  = array.from(pe00_bn,  pe01_bn,  pe02_bn,  pe03_bn,  pe04_bn,  pe05_bn,  pe06_bn,  pe07_bn,  pe08_bn,  pe09_bn,  pe10_bn,  pe11_bn,  pe12_bn,  pe13_bn,  pe14_bn,  pe15_bn)
+peSnArr  = array.from(pe00_sn,  pe01_sn,  pe02_sn,  pe03_sn,  pe04_sn,  pe05_sn,  pe06_sn,  pe07_sn,  pe08_sn,  pe09_sn,  pe10_sn,  pe11_sn,  pe12_sn,  pe13_sn,  pe14_sn,  pe15_sn)
+peSlArr  = array.from(pe00_sl,  pe01_sl,  pe02_sl,  pe03_sl,  pe04_sl,  pe05_sl,  pe06_sl,  pe07_sl,  pe08_sl,  pe09_sl,  pe10_sl,  pe11_sl,  pe12_sl,  pe13_sl,  pe14_sl,  pe15_sl)
+peTsArr  = array.from(pe00_ts,  pe01_ts,  pe02_ts,  pe03_ts,  pe04_ts,  pe05_ts,  pe06_ts,  pe07_ts,  pe08_ts,  pe09_ts,  pe10_ts,  pe11_ts,  pe12_ts,  pe13_ts,  pe14_ts,  pe15_ts)
+
+// ─────────────────────────────────────────────────────────────
+// IST Session & Time Helpers (09:00 to 15:45 IST; cutoff 09:15)
+// ─────────────────────────────────────────────────────────────
+int istHour   = hour(time, IST_TZ)
+int istMinute = minute(time, IST_TZ)
+int istMinOfDay = istHour * 60 + istMinute
+
+// 09:00 IST = 540 mins, 15:45 IST = 945 mins, 09:15 IST = 555 mins
+bool inSessionWindow = (istMinOfDay >= 540) and (istMinOfDay <= 945)
+bool beforeNextCutoff = (istMinOfDay <= 555)
+
+// Unique YYYYMMDD integer in IST for session rollover detection
+int istYmd = year(time, IST_TZ) * 10000 + month(time, IST_TZ) * 100 + dayofmonth(time, IST_TZ)
+
+f_numText(float v) =>
+    na(v) ? "—" : str.tostring(v, format.mintick)
+
+f_tsText(int ts) =>
+    if na(ts)
+        "—"
+    else
+        string fmt = showSecTime ? "HH:mm:ss" : "HH:mm"
+        str.format_time(ts, fmt, IST_TZ)
+
+f_sigName(int tr, int fb, int fs, int bn, int sn) =>
+    na(tr) or tr == 0 ? "—" :
+      bn == 1 ? "BUY NOW" :
+      sn == 1 ? "SELL NOW" :
+      fb == 1 ? "FLIP BUY" :
+      fs == 1 ? "FLIP SELL" :
+      tr == 1 ? "BULL" : "BEAR"
+
+f_sigCellText(int tr, int fb, int fs, int bn, int sn, int ts) =>
+    string sig = f_sigName(tr, fb, fs, bn, sn)
+    if sig == "—" or not showSigTime
+        sig
+    else
+        sig + "\n" + f_tsText(ts)
+
+f_sigColor(int tr, int fb, int fs, int bn, int sn) =>
+    na(tr) or tr == 0 ? color.gray :
+      bn == 1 or fb == 1 ? color.lime :
+      sn == 1 or fs == 1 ? color.red :
+      tr == 1 ? color.new(color.lime, 20) : color.new(color.red, 20)
+
+// ─────────────────────────────────────────────────────────────
+// Daily Paired Signal Matching & First-Match Webhook State
+// ─────────────────────────────────────────────────────────────
+var int   curSessionYmd    = na
+var bool  firstMatchSent   = false
+var bool  invalidSentToday = false
+
+var int[]    dayMatchStrikes = array.new_int()
+var string[] dayMatchPairs   = array.new_string()
+var string[] dayMatchTimes   = array.new_string()
+var float[]  dayMatchCeLtp   = array.new_float()
+var float[]  dayMatchPeLtp   = array.new_float()
+
+var int      prevSessionYmd   = na
+var int[]    prevMatchStrikes = array.new_int()
+var string[] prevMatchPairs   = array.new_string()
+var string[] prevMatchTimes   = array.new_string()
+var float[]  prevMatchCeLtp   = array.new_float()
+var float[]  prevMatchPeLtp   = array.new_float()
+
+if na(curSessionYmd) or istYmd != curSessionYmd
+    if not na(curSessionYmd) and array.size(dayMatchStrikes) > 0
+        prevSessionYmd := curSessionYmd
+        array.clear(prevMatchStrikes)
+        array.clear(prevMatchPairs)
+        array.clear(prevMatchTimes)
+        array.clear(prevMatchCeLtp)
+        array.clear(prevMatchPeLtp)
+        for k = 0 to array.size(dayMatchStrikes) - 1
+            array.push(prevMatchStrikes, array.get(dayMatchStrikes, k))
+            array.push(prevMatchPairs,   array.get(dayMatchPairs, k))
+            array.push(prevMatchTimes,   array.get(dayMatchTimes, k))
+            array.push(prevMatchCeLtp,   array.get(dayMatchCeLtp, k))
+            array.push(prevMatchPeLtp,   array.get(dayMatchPeLtp, k))
+
+    curSessionYmd    := istYmd
+    firstMatchSent   := false
+    invalidSentToday := false
+    array.clear(dayMatchStrikes)
+    array.clear(dayMatchPairs)
+    array.clear(dayMatchTimes)
+    array.clear(dayMatchCeLtp)
+    array.clear(dayMatchPeLtp)
+
+bool barAllowedForWebhook = not requireConf or barstate.isconfirmed
+
+if enableMatch and inSessionWindow and barAllowedForWebhook
+    for i = 0 to 15
+        int strike = 25000 + i * 100
+
+        bool ceBuyNow  = (ceFbArr.get(i) == 1)
+        bool peSellNow = (peFsArr.get(i) == 1)
+        bool peBuyNow  = (peFbArr.get(i) == 1)
+        bool ceSellNow = (ceFsArr.get(i) == 1)
+
+        bool peSellRecent = false
+        bool ceBuyRecent  = false
+        bool ceSellRecent = false
+        bool peBuyRecent  = false
+
+        for b = 0 to oppLookback
+            if peSellNow or (b > 0 and peFsArr.get(i)[b] == 1)
+                peSellRecent := true
+            if ceBuyNow or (b > 0 and ceFbArr.get(i)[b] == 1)
+                ceBuyRecent := true
+            if ceSellNow or (b > 0 and ceFsArr.get(i)[b] == 1)
+                ceSellRecent := true
+            if peBuyNow or (b > 0 and peFbArr.get(i)[b] == 1)
+                peBuyRecent := true
+
+        bool pair1Match = (ceBuyNow and peSellRecent) or (peSellNow and ceBuyRecent)
+        bool pair2Match = (peBuyNow and ceSellRecent) or (ceSellNow and peBuyRecent)
+
+        if pair1Match or pair2Match
+            string pairDesc = pair1Match ? "CE_BUY + PE_SELL" : "PE_BUY + CE_SELL"
+            string tsStr    = str.format_time(time, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
+            float  cLtpVal  = ceLtpArr.get(i)
+            float  pLtpVal  = peLtpArr.get(i)
+
+            array.push(dayMatchStrikes, strike)
+            array.push(dayMatchPairs,   pairDesc)
+            array.push(dayMatchTimes,   tsStr)
+            array.push(dayMatchCeLtp,   cLtpVal)
+            array.push(dayMatchPeLtp,   pLtpVal)
+
+            if not firstMatchSent
+                firstMatchSent := true
+                string ceSigLabel = pair1Match ? "BUY" : "SELL"
+                string peSigLabel = pair1Match ? "SELL" : "BUY"
+                string dateOnly   = str.format_time(time, "yyyy-MM-dd", IST_TZ)
+
+                string payload =
+                     '{"date":"' + dateOnly +
+                     '","datetime_ist":"' + tsStr +
+                     '","strike":' + str.tostring(strike) +
+                     ',"ce_symbol":"NSE:NIFTY261222C' + str.tostring(strike) +
+                     '","pe_symbol":"NSE:NIFTY261222P' + str.tostring(strike) +
+                     '","ce_signal":"' + ceSigLabel +
+                     '","pe_signal":"' + peSigLabel +
+                     '","pair":"' + pairDesc +
+                     '","ce_ltp":' + (na(cLtpVal) ? "null" : str.tostring(cLtpVal, format.mintick)) +
+                     ',"pe_ltp":' + (na(pLtpVal) ? "null" : str.tostring(pLtpVal, format.mintick)) +
+                     ',"is_valid":"yes"}'
+
+                alert(payload, alert.freq_once_per_bar)
+
+    if sendInvalidWh and (istMinOfDay == 945) and not firstMatchSent and not invalidSentToday
+        invalidSentToday := true
+        string dateOnly = str.format_time(time, "yyyy-MM-dd", IST_TZ)
+        string tsStr    = str.format_time(time, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
+        string payloadNo =
+             '{"date":"' + dateOnly +
+             '","datetime_ist":"' + tsStr +
+             '","strike":null,"ce_symbol":null,"pe_symbol":null,"ce_signal":null,"pe_signal":null,"pair":null,"ce_ltp":null,"pe_ltp":null,"is_valid":"no"}'
+        alert(payloadNo, alert.freq_once_per_bar)
+
+// ─────────────────────────────────────────────────────────────
+// Main Live Strike Table (top_right)
+// ─────────────────────────────────────────────────────────────
+int numCols = showSlCol ? 7 : 5
+
+var table optTable = table.new(
+     position.top_right,
+     numCols,
+     17,
+     bgcolor = color.new(color.black, 15),
+     frame_width = 1,
+     frame_color = color.gray,
+     border_width = 1,
+     border_color = color.gray
+ )
+
+// ─────────────────────────────────────────────────────────────
+// Past-Day Matched Strikes Table (bottom_left, first N rows)
+// Header row (0) + up to 50 data rows (1..50)
+// ─────────────────────────────────────────────────────────────
+var table prevMatchTable = table.new(
+     position.bottom_left,
+     4,
+     51,
+     bgcolor = color.new(color.black, 15),
+     frame_width = 1,
+     frame_color = color.gray,
+     border_width = 1,
+     border_color = color.gray
+ )
+
+if barstate.islast
+    table.cell(optTable, 0, 0, "Strike", text_color = color.white, bgcolor = color.new(color.blue, 0), text_size = size.small)
+    table.cell(optTable, 1, 0, "CE LTP", text_color = color.white, bgcolor = color.new(color.green, 0), text_size = size.small)
+    table.cell(optTable, 2, 0, showSigTime ? "CE Sig (IST)" : "CE Sig", text_color = color.white, bgcolor = color.new(color.green, 20), text_size = size.small)
+    if showSlCol
+        table.cell(optTable, 3, 0, "CE SL", text_color = color.white, bgcolor = color.new(color.green, 35), text_size = size.small)
+
+    int peLtpCol = showSlCol ? 4 : 3
+    int peSigCol = showSlCol ? 5 : 4
+    int peSlCol  = 6
+
+    table.cell(optTable, peLtpCol, 0, "PE LTP", text_color = color.white, bgcolor = color.new(color.red, 0), text_size = size.small)
+    table.cell(optTable, peSigCol, 0, showSigTime ? "PE Sig (IST)" : "PE Sig", text_color = color.white, bgcolor = color.new(color.red, 20), text_size = size.small)
+    if showSlCol
+        table.cell(optTable, peSlCol, 0, "PE SL", text_color = color.white, bgcolor = color.new(color.red, 35), text_size = size.small)
+
+    for i = 0 to 15
+        int strike = 25000 + i * 100
+        color bg = i % 2 == 0 ? color.new(color.black, 20) : color.new(color.gray, 85)
+
+        float cLtp = ceLtpArr.get(i)
+        int   cTr  = ceTrArr.get(i)
+        int   cFb  = ceFbArr.get(i)
+        int   cFs  = ceFsArr.get(i)
+        int   cBn  = ceBnArr.get(i)
+        int   cSn  = ceSnArr.get(i)
+        float cSl  = ceSlArr.get(i)
+        int   cTs  = ceTsArr.get(i)
+
+        float pLtp = peLtpArr.get(i)
+        int   pTr  = peTrArr.get(i)
+        int   pFb  = peFbArr.get(i)
+        int   pFs  = peFsArr.get(i)
+        int   pBn  = peBnArr.get(i)
+        int   pSn  = peSnArr.get(i)
+        float pSl  = peSlArr.get(i)
+        int   pTs  = peTsArr.get(i)
+
+        table.cell(optTable, 0, i + 1, str.tostring(strike), text_color = color.white, bgcolor = bg, text_size = size.small, text_halign = text.align_right)
+
+        table.cell(optTable, 1, i + 1, f_numText(cLtp), text_color = color.lime, bgcolor = bg, text_size = size.small, text_halign = text.align_right)
+        table.cell(optTable, 2, i + 1, f_sigCellText(cTr, cFb, cFs, cBn, cSn, cTs), text_color = f_sigColor(cTr, cFb, cFs, cBn, cSn), bgcolor = bg, text_size = size.small, text_halign = text.align_center)
+        if showSlCol
+            table.cell(optTable, 3, i + 1, f_numText(cSl), text_color = color.yellow, bgcolor = bg, text_size = size.small, text_halign = text.align_right)
+
+        table.cell(optTable, peLtpCol, i + 1, f_numText(pLtp), text_color = color.red, bgcolor = bg, text_size = size.small, text_halign = text.align_right)
+        table.cell(optTable, peSigCol, i + 1, f_sigCellText(pTr, pFb, pFs, pBn, pSn, pTs), text_color = f_sigColor(pTr, pFb, pFs, pBn, pSn), bgcolor = bg, text_size = size.small, text_halign = text.align_center)
+        if showSlCol
+            table.cell(optTable, peSlCol, i + 1, f_numText(pSl), text_color = color.yellow, bgcolor = bg, text_size = size.small, text_halign = text.align_right)
+
+    // Past-day matched strikes table at bottom_left (first N happened rows)
+    bool showPastNow = showPrevTbl and (forceShowPr or beforeNextCutoff) and (array.size(prevMatchStrikes) > 0)
+    table.clear(prevMatchTable, 0, 0, 3, 50)
+
+    if showPastNow
+        string hdrSuffix = na(prevSessionYmd) ? "" : " (" + str.tostring(prevSessionYmd) + ")"
+        table.cell(prevMatchTable, 0, 0, "Past Strike" + hdrSuffix, text_color = color.white, bgcolor = color.new(color.purple, 0), text_size = size.small)
+        table.cell(prevMatchTable, 1, 0, "Pair", text_color = color.white, bgcolor = color.new(color.purple, 20), text_size = size.small)
+        table.cell(prevMatchTable, 2, 0, "LTP (CE/PE)", text_color = color.white, bgcolor = color.new(color.purple, 30), text_size = size.small)
+        table.cell(prevMatchTable, 3, 0, "Time (IST)", text_color = color.white, bgcolor = color.new(color.purple, 40), text_size = size.small)
+
+        int rowsToShow = math.min(array.size(prevMatchStrikes), prevMaxRows)
+        for r = 0 to rowsToShow - 1
+            color  rbg   = r % 2 == 0 ? color.new(color.black, 20) : color.new(color.gray, 85)
+            int    mStrk = array.get(prevMatchStrikes, r)
+            string mPr   = array.get(prevMatchPairs, r)
+            string mTs   = array.get(prevMatchTimes, r)
+            float  mCe   = array.get(prevMatchCeLtp, r)
+            float  mPe   = array.get(prevMatchPeLtp, r)
+
+            table.cell(prevMatchTable, 0, r + 1, str.tostring(mStrk), text_color = color.white, bgcolor = rbg, text_size = size.small, text_halign = text.align_right)
+            table.cell(prevMatchTable, 1, r + 1, mPr, text_color = color.aqua, bgcolor = rbg, text_size = size.small, text_halign = text.align_center)
+            table.cell(prevMatchTable, 2, r + 1, f_numText(mCe) + " / " + f_numText(mPe), text_color = color.yellow, bgcolor = rbg, text_size = size.small, text_halign = text.align_right)
+            table.cell(prevMatchTable, 3, r + 1, mTs, text_color = color.white, bgcolor = rbg, text_size = size.small, text_halign = text.align_right)
