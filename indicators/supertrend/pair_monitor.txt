@@ -74,6 +74,7 @@ requireConf      = input.bool(true, "Require Confirmed Bar", group=grpMatch)
 maxSignals       = input.int(50, "Max Signals Across 4 Tables", minval=1, maxval=50, group=grpMatch)
 rowsPerTable     = input.int(25, "Rows Per Table (Max 25)", minval=1, maxval=25, group=grpMatch)
 sendWebhook      = input.bool(true, "Send Supertrend, XM Levels & Exit Webhooks (Live Session Only)", group=grpMatch)
+enablePineLogs   = input.bool(true, "Enable Pine Logs (Runtime Diagnostics)", group=grpMatch)
 
 grpTbl      = "Table Display"
 showSecTime = input.bool(true, "Include Seconds in Timestamp", group=grpTbl)
@@ -82,6 +83,27 @@ showEmptyT  = input.bool(false, "Show Empty Slot Tables", group=grpTbl)
 
 string IST_TZ     = "Asia/Kolkata"
 int    MS_PER_DAY = 86400000
+
+// ─────────────────────────────────────────────────────────────
+// Runtime Logging Helpers (Pine Logs)
+// ─────────────────────────────────────────────────────────────
+f_logInfo(string msg) =>
+    if enablePineLogs
+        log.info("[PAIR_MON] " + msg)
+
+f_logWarn(string msg) =>
+    if enablePineLogs
+        log.warning("[PAIR_MON] " + msg)
+
+f_logError(string msg) =>
+    if enablePineLogs
+        log.error("[PAIR_MON] " + msg)
+
+f_whSkipReason(bool isShockRow, bool liveSess) =>
+    not sendWebhook ? "sendWebhook=OFF" :
+     not liveSess ? "not_live_session" :
+     (isShockRow and not sendShockWh) ? "shock_blocked(sendShockWh=OFF)" :
+     "none"
 
 // ─────────────────────────────────────────────────────────────
 // Reference Supertrend + XM-TradeEdgePro BUY SL/TP Helpers
@@ -554,6 +576,7 @@ if na(curSessionYmd) or activeYmd != curSessionYmd
     array.clear(sigXmTp1)
     array.clear(sigXmTp2)
     array.clear(sigXmTp3)
+    f_logInfo("Session buffer reset for activeYmd=" + str.tostring(activeYmd) + " isLiveSession=" + str.tostring(isLiveSession))
 
 f_hasTimestamp(int barTs) =>
     bool exists = false
@@ -607,6 +630,7 @@ f_sendSupertrendWebhook(string tagId, string eventKey, int strike, string pairCo
          ',"entry_price":' + (na(entryPrc) ? "null" : str.tostring(entryPrc, format.mintick)) + '}}'
 
     alert(payload, alert.freq_once_per_bar)
+    f_logInfo("WH_SENT type=supertrend tag=" + tagId + " event=" + eventKey + " shock=" + str.tostring(isShockRow) + " ts=" + tsFull)
     true
 
 f_sendXmLevelsWebhook(string tagId, string eventKey, int strike, string pairCode, bool isShockRow, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3) =>
@@ -639,6 +663,7 @@ f_sendXmLevelsWebhook(string tagId, string eventKey, int strike, string pairCode
          ',"xm_tp3_exact":' + (na(xmTp3) ? "null" : str.tostring(xmTp3, format.mintick)) + '}}'
 
     alert(payload, alert.freq_once_per_bar)
+    f_logInfo("WH_SENT type=xm_levels tag=" + tagId + " event=" + eventKey + " tps=" + tpLevels + " sl=" + slLevel + " ts=" + tsFull)
     true
 
 f_sendExitWebhook(string tagId, string eventKey, float targetVal) =>
@@ -649,6 +674,7 @@ f_sendExitWebhook(string tagId, string eventKey, float targetVal) =>
          ',"exit":true}'
 
     alert(payload, alert.freq_once_per_bar)
+    f_logInfo("WH_SENT type=exit tag=" + tagId + " event=" + eventKey + " target=" + f_intStr(targetVal))
     true
 
 f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3, bool canSendWebhook) =>
@@ -705,6 +731,9 @@ f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, float cL
         if xmMatchNow
             // Defer first XM webhook to next confirmed bar if supertrend_webhook already used this bar.
             array.set(sigXmPendingWh, array.size(sigXmPendingWh) - 1, true)
+            f_logInfo("XM_DEFERRED_ON_STORE tag=" + tagId + " xmTs=" + str.tostring(xmTs))
+    else
+        f_logWarn("WH_SKIPPED type=supertrend tag=" + tagId + " reason=" + f_whSkipReason(isShockRow, isLiveSession))
     sentSt
 
 // Track entry_price touch/cross, lock FIRST XM BUY levels for table, send 1-to-1 XM webhook, and monitor Exit Target
@@ -737,6 +766,7 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                 bool exactTouch  = curLtp == entryP
                 if crossedDown or crossedUp or exactTouch
                     array.set(sigEntryHitIst, k, tsIst)
+                    f_logInfo("ENTRY_HIT tag=" + tagId + " entry=" + str.tostring(entryP, format.mintick) + " hitIst=" + tsIst)
 
             if not na(curLtp)
                 array.set(sigPrevLegLtp, k, curLtp)
@@ -764,6 +794,7 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                     array.set(sigXmTp2,    k, xT2)
                     array.set(sigXmTp3,    k, xT3)
                     xmLocked := true
+                    f_logInfo("XM_LOCKED tag=" + tagId + " xmTs=" + str.tostring(xTs) + " sl=" + f_intStr(xSl) + " tp1=" + f_intStr(xT1))
 
                 // 2) Send AT MOST ONE XM webhook for this tag_id using the locked first XM values
                 if xmLocked and not xmSent and whAllowed
@@ -781,6 +812,7 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                             array.set(sigXmPendingWh, k, false)
                     else
                         array.set(sigXmPendingWh, k, true)
+                        f_logWarn("WH_DEFERRED type=xm_levels tag=" + tagId + " reason=same_bar_throttle")
                 else if pendingWh and not xmSent and whAllowed and (na(lastWhBarTime) or time > lastWhBarTime)
                     int   curTs    = array.get(sigLastXmTs, k)
                     float curEntry = array.get(sigXmEntry, k)
@@ -793,6 +825,8 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                         lastWhBarTime := time
                         array.set(sigXmSent,      k, true)
                         array.set(sigXmPendingWh, k, false)
+                else if xmLocked and not xmSent and not whAllowed and time == sigTs
+                    f_logWarn("WH_SKIPPED type=xm_levels tag=" + tagId + " reason=" + f_whSkipReason(isShock, isLiveSession))
 
             // 3) Internal Exit Target Monitor (<=120: +40, >120 & <=200: +50, >200: +60)
             if not exitSent and not na(exitTgt) and time > sigTs
@@ -803,6 +837,7 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                     array.set(sigTargetDetail, k, detailStr)
                     array.set(sigTargetMetLk,  k, true)
                     tgtLk := true
+                    f_logInfo("EXIT_TGT_HIT tag=" + tagId + " ltp=" + str.tostring(curLtp, format.mintick) + " tgt=" + f_intStr(exitTgt))
                 if hitTargetNow or exitPend
                     if whAllowed
                         if na(lastWhBarTime) or time > lastWhBarTime
@@ -817,6 +852,9 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                                     array.set(sigTargetMetLk,  k, true)
                         else
                             array.set(sigExitPending, k, true)
+                            f_logWarn("WH_DEFERRED type=exit tag=" + tagId + " reason=same_bar_throttle")
+                    else
+                        f_logWarn("WH_SKIPPED type=exit tag=" + tagId + " reason=" + f_whSkipReason(isShock, isLiveSession))
 
 bool barAllowed = not requireConf or barstate.isconfirmed
 bool dateMatch  = (istYmd == activeYmd)
@@ -873,6 +911,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                 bool   whEligible = not bestShock or sendShockWh
                 bool   allowWhNow = sendWebhook and isLiveSession and whEligible
                 sigSeqCounter += 1
+                f_logInfo("PAIR_MATCH seq=" + str.tostring(sigSeqCounter) + " strike=" + str.tostring(bestStrike) + " pair=" + bestPair + " shock=" + str.tostring(bestShock) + " allowWh=" + str.tostring(allowWhNow))
                 bool   sentSt     = f_storeSignal(sigSeqCounter, bestStrike, bestPair, bestShock, ceLtpArr.get(bestIdx), peLtpArr.get(bestIdx), confPrc, entryPrc, niftyLtp, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
                 if sentSt
                     lastWhBarTime := time
@@ -912,6 +951,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                     bool   whEligible = not isShock or sendShockWh
                     bool   allowWhNow = sendWebhook and isLiveSession and whEligible
                     sigSeqCounter += 1
+                    f_logInfo("PAIR_MATCH seq=" + str.tostring(sigSeqCounter) + " strike=" + str.tostring(strike) + " pair=" + pairCode + " shock=" + str.tostring(isShock) + " allowWh=" + str.tostring(allowWhNow))
                     bool   sentSt     = f_storeSignal(sigSeqCounter, strike, pairCode, isShock, ceLtpArr.get(i), peLtpArr.get(i), confPrc, entryPrc, niftyLtp, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
                     if sentSt
                         lastWhBarTime := time
@@ -1043,4 +1083,3 @@ if barstate.islast
         f_renderChunk(tbl2, 2, s2, e2, cap, tSize, hdrMeta, false)
         f_renderChunk(tbl1, 3, s3, e3, cap, tSize, hdrMeta, false)
         f_renderChunk(tbl4, 4, s4, e4, cap, tSize, hdrMeta, false)
- 
