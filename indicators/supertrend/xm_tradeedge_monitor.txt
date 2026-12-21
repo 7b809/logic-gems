@@ -44,6 +44,15 @@ xmVpRows        = input.int(24, "VP Rows", minval=10, maxval=100, group=grpXm)
 xmVpVaPct       = input.float(70.0, "VP Value Area %", minval=50, maxval=95, step=5, group=grpXm)
 xmVpAccurate    = input.bool(true, "VP Accurate Volume Distribution", group=grpXm)
 
+grpWh = "Plain-Text Webhook (Daily Mon-Fri at 15:41 IST)"
+enableWh341    = input.bool(true, "Enable Daily Mon-Fri 15:41 IST Plain-Text Webhook", group=grpWh)
+sendHourIst    = input.int(15, "Alert Send Hour (IST)", minval=9, maxval=15, group=grpWh)
+sendMinIst     = input.int(41, "Alert Send Minute (IST)", minval=0, maxval=59, group=grpWh)
+targetHourIst  = input.int(15, "Nearest Signal Target Hour (IST)", minval=9, maxval=15, group=grpWh)
+targetMinIst   = input.int(40, "Nearest Signal Target Minute (IST)", minval=0, maxval=59, group=grpWh)
+maxDiffMins    = input.int(30, "Max Allowed Distance from Target (Mins, 0 = Any)", minval=0, maxval=360, group=grpWh)
+preferLegSide  = input.string("BOTH", "Candidate Legs", options=["BOTH", "CE_ONLY", "PE_ONLY"], group=grpWh)
+
 grpTbl = "Table Display"
 tblPosOpt   = input.string("bottom_right", "Table Position", options=["bottom_right", "top_right", "top_left", "bottom_left"], group=grpTbl)
 tblSizeOpt  = input.string("small", "Table Text Size", options=["tiny", "small", "normal"], group=grpTbl)
@@ -52,6 +61,7 @@ requireConf = input.bool(true, "Lock Signals on Confirmed Bars Only", group=grpT
 
 string IST_TZ = "Asia/Kolkata"
 int NUM_STRIKES = 16
+int MS_PER_MIN = 60000
 
 // ─────────────────────────────────────────────────────────────
 // XM-TradeEdgePro Helpers
@@ -73,6 +83,21 @@ f_tblPos(string p) =>
      p == "top_left"    ? position.top_left :
      p == "bottom_left" ? position.bottom_left :
      position.bottom_right
+
+f_timeOnDayIst(int barTs, int hh, int mm) =>
+    timestamp(
+         IST_TZ,
+         year(barTs, IST_TZ),
+         month(barTs, IST_TZ),
+         dayofmonth(barTs, IST_TZ),
+         hh,
+         mm,
+         0
+     )
+
+f_isMonToFriIst(int barTs) =>
+    int dow = dayofweek(barTs, IST_TZ)
+    dow >= dayofweek.monday and dow <= dayofweek.friday
 
 f_xmSupertrend(float src, float factor, int len) =>
     float atrVal = ta.atr(len)
@@ -160,6 +185,8 @@ f_xmLegBundle() =>
          (xmHighVolOnly ? xmVolOk : true) and
          (xmSignalsTrendCloud ? (xmTrendCloudPeriod == "New" ? xmEma150 > xmEma250 : close > xmTrendCloud) : true)
 
+    bool xmBear = ta.crossunder(close, xmStVal)
+
     float xmEmaTrend = xmShowEMA ? ta.ema(close, xmEmaLen) : na
     float xmAtrTrend = xmShowEMA ? ta.atr(xmAtrLen) * xmAtrBandMult : na
     var float xmAtrBandTrend = na
@@ -217,7 +244,7 @@ f_xmLegBundle() =>
     float tp2      = effEntry + effRisk * xmMultTp2
     float tp3      = effEntry + effRisk * xmMultTp3
 
-    int sigFlag = xmBull ? 1 : 0
+    int sigFlag = xmBull ? 1 : (xmBear ? -1 : 0)
     [sigFlag, effEntry, effSl, tp1, tp2, tp3]
 
 f_getLeg(simple string sym) =>
@@ -293,42 +320,130 @@ peT3Arr  = array.from(p00_t3, p01_t3, p02_t3, p03_t3, p04_t3, p05_t3, p06_t3, p0
 // ─────────────────────────────────────────────────────────────
 // Per-Strike Latest CE & PE Signal Memory (all 16 strikes)
 // ─────────────────────────────────────────────────────────────
+var string[] lastCeSig   = array.new_string(NUM_STRIKES, "—")
 var float[]  lastCeEntry = array.new_float(NUM_STRIKES, na)
 var float[]  lastCeSl    = array.new_float(NUM_STRIKES, na)
 var string[] lastCeTps   = array.new_string(NUM_STRIKES, "—")
 var int[]    lastCeTime  = array.new_int(NUM_STRIKES, na)
 var float[]  lastCeSpot  = array.new_float(NUM_STRIKES, na)
 
+var string[] lastPeSig   = array.new_string(NUM_STRIKES, "—")
 var float[]  lastPeEntry = array.new_float(NUM_STRIKES, na)
 var float[]  lastPeSl    = array.new_float(NUM_STRIKES, na)
 var string[] lastPeTps   = array.new_string(NUM_STRIKES, "—")
 var int[]    lastPeTime  = array.new_int(NUM_STRIKES, na)
 var float[]  lastPeSpot  = array.new_float(NUM_STRIKES, na)
 
+var int  lastDayYmd  = na
+var bool sentTodayWh = false
+
+int barYmd = year(time, IST_TZ) * 10000 + month(time, IST_TZ) * 100 + dayofmonth(time, IST_TZ)
+if na(lastDayYmd) or barYmd != lastDayYmd
+    lastDayYmd  := barYmd
+    sentTodayWh := false
+
 bool barOk = not requireConf or barstate.isconfirmed
 
 if barOk
     for i = 0 to NUM_STRIKES - 1
-        if array.get(ceSigArr, i) == 1
+        int ceFlag = array.get(ceSigArr, i)
+        if ceFlag == 1
+            array.set(lastCeSig,   i, "BUY")
             array.set(lastCeEntry, i, array.get(ceEntArr, i))
             array.set(lastCeSl,    i, array.get(ceSlArr,  i))
             array.set(lastCeTps,   i, f_tpStr(array.get(ceT1Arr, i), array.get(ceT2Arr, i), array.get(ceT3Arr, i)))
             array.set(lastCeTime,  i, time)
             array.set(lastCeSpot,  i, niftySpot)
+        else if ceFlag == -1
+            array.set(lastCeSig,  i, "SELL")
+            array.set(lastCeTime, i, time)
+            array.set(lastCeSpot, i, niftySpot)
 
-        if array.get(peSigArr, i) == 1
+        int peFlag = array.get(peSigArr, i)
+        if peFlag == 1
+            array.set(lastPeSig,   i, "BUY")
             array.set(lastPeEntry, i, array.get(peEntArr, i))
             array.set(lastPeSl,    i, array.get(peSlArr,  i))
             array.set(lastPeTps,   i, f_tpStr(array.get(peT1Arr, i), array.get(peT2Arr, i), array.get(peT3Arr, i)))
             array.set(lastPeTime,  i, time)
             array.set(lastPeSpot,  i, niftySpot)
+        else if peFlag == -1
+            array.set(lastPeSig,  i, "SELL")
+            array.set(lastPeTime, i, time)
+            array.set(lastPeSpot, i, niftySpot)
 
 // ─────────────────────────────────────────────────────────────
-// All-Strikes Table (10 cols: Strike + 4 CE + 4 PE + NIFTY Spot)
+// Daily Mon-Fri 15:41 IST Plain-Text Webhook
+// (Selects latest signal across all strikes nearest to 15:40 IST)
+// ─────────────────────────────────────────────────────────────
+int    targetTs   = f_timeOnDayIst(time, targetHourIst, targetMinIst)
+int    sendTs     = f_timeOnDayIst(time, sendHourIst, sendMinIst)
+bool   isWeekday  = f_isMonToFriIst(time)
+int    bestIdx    = -1
+string bestSide   = ""
+int    bestSigTs  = na
+float  bestDiffMs = 1e18
+float  maxDiffMs  = maxDiffMins > 0 ? float(maxDiffMins * MS_PER_MIN) : 1e18
+
+if barOk and isWeekday
+    for i = 0 to NUM_STRIKES - 1
+        if preferLegSide != "PE_ONLY"
+            int ceTs = array.get(lastCeTime, i)
+            if not na(ceTs)
+                float dCe = math.abs(float(ceTs - targetTs))
+                if dCe <= maxDiffMs and dCe < bestDiffMs
+                    bestDiffMs := dCe
+                    bestIdx    := i
+                    bestSide   := "CE"
+                    bestSigTs  := ceTs
+
+        if preferLegSide != "CE_ONLY"
+            int peTs = array.get(lastPeTime, i)
+            if not na(peTs)
+                float dPe = math.abs(float(peTs - targetTs))
+                if dPe <= maxDiffMs and dPe < bestDiffMs
+                    bestDiffMs := dPe
+                    bestIdx    := i
+                    bestSide   := "PE"
+                    bestSigTs  := peTs
+
+bool shouldFireWh = enableWh341 and isWeekday and not sentTodayWh and time >= sendTs and bestIdx >= 0
+
+if shouldFireWh
+    int    stk      = baseStrike + bestIdx * strikeStep
+    bool   isCe     = bestSide == "CE"
+    string legSig   = isCe ? array.get(lastCeSig,   bestIdx) : array.get(lastPeSig,   bestIdx)
+    float  legEntry = isCe ? array.get(lastCeEntry, bestIdx) : array.get(lastPeEntry, bestIdx)
+    float  legSl    = isCe ? array.get(lastCeSl,    bestIdx) : array.get(lastPeSl,    bestIdx)
+    string legTps   = isCe ? array.get(lastCeTps,   bestIdx) : array.get(lastPeTps,   bestIdx)
+    float  legSpot  = isCe ? array.get(lastCeSpot,  bestIdx) : array.get(lastPeSpot,  bestIdx)
+    string symName  = "NSE:NIFTY261222" + (isCe ? "C" : "P") + str.tostring(stk)
+    string sigIst   = str.format_time(bestSigTs, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
+    string barIst   = str.format_time(time,      "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
+    float  diffMins = bestDiffMs / float(MS_PER_MIN)
+
+    string plainMsg =
+         "XM-TradeEdge Monitor (Mon-Fri 15:41 IST Alert)\n" +
+         "Symbol: " + symName + "\n" +
+         "Strike: " + str.tostring(stk) + " " + bestSide + "\n" +
+         "Signal: " + legSig + "\n" +
+         "Entry: " + f_num(legEntry) + "\n" +
+         "SL: " + f_num(legSl) + "\n" +
+         "Targets: " + legTps + "\n" +
+         "Signal Time: " + sigIst + "\n" +
+         "NIFTY Spot: " + f_num(legSpot) + "\n" +
+         "Delta from 15:40: " + str.tostring(diffMins, "#.##") + " min\n" +
+         "Alert Time: " + barIst
+
+    alert(plainMsg, alert.freq_once_per_bar)
+    sentTodayWh := true
+
+// ─────────────────────────────────────────────────────────────
+// All-Strikes Table (12 cols: Strike + 5 CE + 5 PE + NIFTY Spot)
 // ─────────────────────────────────────────────────────────────
 var table allTbl = table.new(
      f_tblPos(tblPosOpt),
-     10,
+     12,
      NUM_STRIKES + 2,
      bgcolor = color.new(color.black, 12),
      frame_width = 1,
@@ -339,26 +454,28 @@ var table allTbl = table.new(
 
 if barstate.islast
     string tSize = f_txtSize(tblSizeOpt)
-    table.clear(allTbl, 0, 0, 9, NUM_STRIKES + 1)
+    table.clear(allTbl, 0, 0, 11, NUM_STRIKES + 1)
 
     int atmStrike = na(niftySpot) ? -1 : int(math.round(niftySpot / strikeStep) * strikeStep)
 
     // Title Banner
-    string banner = "XM-TradeEdgePro All Strikes (261222) | Live NIFTY: " + f_num(niftySpot) + (atmStrike > 0 ? " | ATM: " + str.tostring(atmStrike) : "")
+    string banner = "XM-TradeEdge Monitor (261222) | Live NIFTY: " + f_num(niftySpot) + (atmStrike > 0 ? " | ATM: " + str.tostring(atmStrike) : "")
     table.cell(allTbl, 0, 0, banner, text_color=color.white, bgcolor=color.new(color.navy, 0), text_size=tSize, text_halign=text.align_center)
-    table.merge_cells(allTbl, 0, 0, 9, 0)
+    table.merge_cells(allTbl, 0, 0, 11, 0)
 
-    // Headers: Strike | 4 CE | 4 PE | NIFTY Spot
-    table.cell(allTbl, 0, 1, "Strike",     text_color=color.white, bgcolor=color.new(color.blue, 15),   text_size=tSize)
-    table.cell(allTbl, 1, 1, "CE Entry",   text_color=color.white, bgcolor=color.new(color.green, 20),  text_size=tSize)
-    table.cell(allTbl, 2, 1, "CE SL",      text_color=color.white, bgcolor=color.new(color.maroon, 15), text_size=tSize)
-    table.cell(allTbl, 3, 1, "CE Targets", text_color=color.white, bgcolor=color.new(color.teal, 15),   text_size=tSize)
-    table.cell(allTbl, 4, 1, "CE Time",    text_color=color.white, bgcolor=color.new(color.green, 40),  text_size=tSize)
-    table.cell(allTbl, 5, 1, "PE Entry",   text_color=color.white, bgcolor=color.new(color.orange, 20), text_size=tSize)
-    table.cell(allTbl, 6, 1, "PE SL",      text_color=color.white, bgcolor=color.new(color.red, 20),    text_size=tSize)
-    table.cell(allTbl, 7, 1, "PE Targets", text_color=color.white, bgcolor=color.new(color.purple, 20), text_size=tSize)
-    table.cell(allTbl, 8, 1, "PE Time",    text_color=color.white, bgcolor=color.new(color.orange, 40), text_size=tSize)
-    table.cell(allTbl, 9, 1, "NIFTY Spot", text_color=color.white, bgcolor=color.new(color.gray, 25),   text_size=tSize)
+    // Headers: Strike | 5 CE | 5 PE | NIFTY Spot
+    table.cell(allTbl, 0,  1, "Strike",     text_color=color.white, bgcolor=color.new(color.blue, 15),   text_size=tSize)
+    table.cell(allTbl, 1,  1, "CE Sig",     text_color=color.white, bgcolor=color.new(color.green, 10),  text_size=tSize)
+    table.cell(allTbl, 2,  1, "CE Entry",   text_color=color.white, bgcolor=color.new(color.green, 20),  text_size=tSize)
+    table.cell(allTbl, 3,  1, "CE SL",      text_color=color.white, bgcolor=color.new(color.maroon, 15), text_size=tSize)
+    table.cell(allTbl, 4,  1, "CE Targets", text_color=color.white, bgcolor=color.new(color.teal, 15),   text_size=tSize)
+    table.cell(allTbl, 5,  1, "CE Time",    text_color=color.white, bgcolor=color.new(color.green, 40),  text_size=tSize)
+    table.cell(allTbl, 6,  1, "PE Sig",     text_color=color.white, bgcolor=color.new(color.orange, 10), text_size=tSize)
+    table.cell(allTbl, 7,  1, "PE Entry",   text_color=color.white, bgcolor=color.new(color.orange, 20), text_size=tSize)
+    table.cell(allTbl, 8,  1, "PE SL",      text_color=color.white, bgcolor=color.new(color.red, 20),    text_size=tSize)
+    table.cell(allTbl, 9,  1, "PE Targets", text_color=color.white, bgcolor=color.new(color.purple, 20), text_size=tSize)
+    table.cell(allTbl, 10, 1, "PE Time",    text_color=color.white, bgcolor=color.new(color.orange, 40), text_size=tSize)
+    table.cell(allTbl, 11, 1, "NIFTY Spot", text_color=color.white, bgcolor=color.new(color.gray, 25),   text_size=tSize)
 
     for i = 0 to NUM_STRIKES - 1
         int rowIdx = i + 2
@@ -366,21 +483,28 @@ if barstate.islast
         bool isAtm = (stk == atmStrike)
         color bg   = isAtm ? color.new(color.blue, 68) : (i % 2 == 0 ? color.new(color.black, 15) : color.new(color.gray, 84))
 
-        int   ceTs = array.get(lastCeTime, i)
-        int   peTs = array.get(lastPeTime, i)
-        float ceSp = array.get(lastCeSpot, i)
-        float peSp = array.get(lastPeSpot, i)
+        string ceSigStr = array.get(lastCeSig, i)
+        string peSigStr = array.get(lastPeSig, i)
+        int    ceTs     = array.get(lastCeTime, i)
+        int    peTs     = array.get(lastPeTime, i)
+        float  ceSp     = array.get(lastCeSpot, i)
+        float  peSp     = array.get(lastPeSpot, i)
 
         float spotAtSig = na(ceSp) ? peSp : (na(peSp) ? ceSp : (nz(ceTs) >= nz(peTs) ? ceSp : peSp))
         string stkLabel = isAtm ? str.tostring(stk) + " ATM" : str.tostring(stk)
 
-        table.cell(allTbl, 0, rowIdx, stkLabel,                        text_color=isAtm ? color.yellow : color.white, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
-        table.cell(allTbl, 1, rowIdx, f_num(array.get(lastCeEntry, i)), text_color=color.lime,   bgcolor=bg, text_size=tSize, text_halign=text.align_right)
-        table.cell(allTbl, 2, rowIdx, f_num(array.get(lastCeSl, i)),    text_color=color.red,    bgcolor=bg, text_size=tSize, text_halign=text.align_right)
-        table.cell(allTbl, 3, rowIdx, array.get(lastCeTps, i),           text_color=color.aqua,   bgcolor=bg, text_size=tSize, text_halign=text.align_right)
-        table.cell(allTbl, 4, rowIdx, f_fmtTime(ceTs),                   text_color=color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
-        table.cell(allTbl, 5, rowIdx, f_num(array.get(lastPeEntry, i)), text_color=color.orange, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
-        table.cell(allTbl, 6, rowIdx, f_num(array.get(lastPeSl, i)),    text_color=color.red,    bgcolor=bg, text_size=tSize, text_halign=text.align_right)
-        table.cell(allTbl, 7, rowIdx, array.get(lastPeTps, i),           text_color=color.yellow, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
-        table.cell(allTbl, 8, rowIdx, f_fmtTime(peTs),                   text_color=color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
-        table.cell(allTbl, 9, rowIdx, f_num(spotAtSig),                  text_color=color.white,  bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        color ceSigCol = ceSigStr == "BUY" ? color.lime : ceSigStr == "SELL" ? color.red : color.silver
+        color peSigCol = peSigStr == "BUY" ? color.lime : peSigStr == "SELL" ? color.red : color.silver
+
+        table.cell(allTbl, 0,  rowIdx, stkLabel,                         text_color=isAtm ? color.yellow : color.white, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
+        table.cell(allTbl, 1,  rowIdx, ceSigStr,                         text_color=ceSigCol, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
+        table.cell(allTbl, 2,  rowIdx, f_num(array.get(lastCeEntry, i)), text_color=color.lime,   bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 3,  rowIdx, f_num(array.get(lastCeSl, i)),    text_color=color.red,    bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 4,  rowIdx, array.get(lastCeTps, i),          text_color=color.aqua,   bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 5,  rowIdx, f_fmtTime(ceTs),                  text_color=color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
+        table.cell(allTbl, 6,  rowIdx, peSigStr,                         text_color=peSigCol, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
+        table.cell(allTbl, 7,  rowIdx, f_num(array.get(lastPeEntry, i)), text_color=color.orange, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 8,  rowIdx, f_num(array.get(lastPeSl, i)),    text_color=color.red,    bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 9,  rowIdx, array.get(lastPeTps, i),          text_color=color.yellow, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 10, rowIdx, f_fmtTime(peTs),                  text_color=color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
+        table.cell(allTbl, 11, rowIdx, f_num(spotAtSig),                 text_color=color.white,  bgcolor=bg, text_size=tSize, text_halign=text.align_right)
