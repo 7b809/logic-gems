@@ -59,24 +59,25 @@ xmVpRows        = input.int(24, "VP Rows", minval=10, maxval=100, group=grpXm)
 xmVpVaPct       = input.float(70.0, "VP Value Area %", minval=50, maxval=95, step=5, group=grpXm)
 xmVpAccurate    = input.bool(true, "VP Accurate Volume Distribution", group=grpXm)
 
-grpMatch         = "Daily 09:00-15:45 IST Same-Time Pair Logic"
-niftySym         = input.string("NSE:NIFTY", "NIFTY Index Symbol (for Nearest Strike)", group=grpMatch)
-useCustomDate    = input.bool(false, "Advanced: Inspect Selected Date (OFF = Auto Market Day)", group=grpMatch)
-targetDateInp    = input.time(timestamp("2026-12-18 00:00 +0530"), "Selected IST Date (when Advanced ON)", group=grpMatch)
-enableMatch      = input.bool(true, "Enable Same-Time CE/PE Signal Check", group=grpMatch)
-markOpeningShock = input.bool(true, "Flag Shock-Proof Signals (09:15-09:16)", group=grpMatch)
-shockCutoffHour  = input.int(9, "Shock Cutoff Hour (IST)", minval=9, maxval=15, group=grpMatch)
-shockCutoffMinIn = input.int(17, "Shock Cutoff Minute (IST)", minval=0, maxval=59, group=grpMatch)
-shockHoldBars    = input.int(0, "Shock-Proof Hold Bars (0 = Off)", minval=0, maxval=5, group=grpMatch)
-sendShockWh      = input.bool(false, "Send Webhook for Shock-Proof Rows (Default OFF)", group=grpMatch)
-filterWhByTrend  = input.bool(true, "Filter Webhooks by Main Index Trend (BULL->CE, BEAR->PE)", group=grpMatch)
+grpMatch              = "Daily 09:00-15:45 IST Same-Time Pair Logic"
+niftySym              = input.string("NSE:NIFTY", "NIFTY Index Symbol (for Nearest Strike)", group=grpMatch)
+maxStrikeDist         = input.float(300.0, "Max Strike Distance For Webhook (0 = Off)", minval=0.0, step=50.0, group=grpMatch)
+useCustomDate         = input.bool(false, "Advanced: Inspect Selected Date (OFF = Auto Market Day)", group=grpMatch)
+targetDateInp         = input.time(timestamp("2026-12-18 00:00 +0530"), "Selected IST Date (when Advanced ON)", group=grpMatch)
+enableMatch           = input.bool(true, "Enable Same-Time CE/PE Signal Check", group=grpMatch)
+markOpeningShock      = input.bool(true, "Flag Shock-Proof Signals (09:15-09:16)", group=grpMatch)
+shockCutoffHour       = input.int(9, "Shock Cutoff Hour (IST)", minval=9, maxval=15, group=grpMatch)
+shockCutoffMinIn      = input.int(17, "Shock Cutoff Minute (IST)", minval=0, maxval=59, group=grpMatch)
+shockHoldBars         = input.int(0, "Shock-Proof Hold Bars (0 = Off)", minval=0, maxval=5, group=grpMatch)
+sendShockWh           = input.bool(false, "Send Webhook for Shock-Proof Rows (Default OFF)", group=grpMatch)
+filterWhByTrend       = input.bool(true, "Filter Webhooks by Main Index Trend (BULL->CE, BEAR->PE)", group=grpMatch)
 halfProfitAfterTrendHit = input.bool(true, "Halve Profit Targets After Prior Trend-Filtered Target Hit", group=grpMatch)
-uniqueTsOnly     = input.bool(true, "Show Unique Timestamps Only (Nearest Strike)", group=grpMatch)
-requireConf      = input.bool(true, "Require Confirmed Bar", group=grpMatch)
-maxSignals       = input.int(50, "Max Signals Across 4 Tables", minval=1, maxval=50, group=grpMatch)
-rowsPerTable     = input.int(25, "Rows Per Table (Max 25)", minval=1, maxval=25, group=grpMatch)
-sendWebhook      = input.bool(true, "Send Supertrend, XM Levels & Exit Webhooks (Live Session Only)", group=grpMatch)
-enablePineLogs   = input.bool(true, "Enable Pine Logs (Runtime Diagnostics)", group=grpMatch)
+uniqueTsOnly          = input.bool(true, "Show Unique Timestamps Only (Nearest Strike)", group=grpMatch)
+requireConf           = input.bool(true, "Require Confirmed Bar", group=grpMatch)
+maxSignals            = input.int(50, "Max Signals Across 4 Tables", minval=1, maxval=50, group=grpMatch)
+rowsPerTable          = input.int(25, "Rows Per Table (Max 25)", minval=1, maxval=25, group=grpMatch)
+sendWebhook           = input.bool(true, "Send Supertrend, XM Levels & Exit Webhooks (Live Session Only)", group=grpMatch)
+enablePineLogs        = input.bool(true, "Enable Pine Logs (Runtime Diagnostics)", group=grpMatch)
 
 grpTbl      = "Table Display"
 showSecTime = input.bool(true, "Include Seconds in Timestamp", group=grpTbl)
@@ -117,11 +118,18 @@ f_whTrendAllowed(string pairCode, float spotVal, float dayOpenVal) =>
          trDir == -1 ? (pairCode == "PE_BUY+CE_SELL") :
          false
 
-f_whSkipReason(bool isShockRow, bool liveSess, bool trendOk) =>
+f_strikeWithinDist(int strike, float spotVal, float maxDist) =>
+    maxDist <= 0.0 or na(spotVal) ? true : math.abs(float(strike) - spotVal) <= maxDist
+
+f_whAllowed(bool isShockRow, bool liveSess, bool trendOk, bool inRange) =>
+    sendWebhook and liveSess and (not isShockRow or sendShockWh) and trendOk and inRange
+
+f_whSkipReason(bool isShockRow, bool liveSess, bool trendOk, bool inRange) =>
     not sendWebhook ? "sendWebhook=OFF" :
      not liveSess ? "not_live_session" :
      (isShockRow and not sendShockWh) ? "shock_blocked(sendShockWh=OFF)" :
      not trendOk ? "trend_filter_blocked" :
+     not inRange ? "strike_distance_exceeded" :
      "none"
 
 // ─────────────────────────────────────────────────────────────
@@ -576,6 +584,7 @@ var int[]    sigStrikes      = array.new_int()
 var string[] sigPairs        = array.new_string()
 var bool[]   sigIsShock      = array.new_bool()
 var bool[]   sigTrendMatch   = array.new_bool()
+var bool[]   sigInRange      = array.new_bool()
 var bool[]   sigHalfProfit   = array.new_bool()
 var string[] sigTimesIst     = array.new_string()
 var float[]  sigCeLtp        = array.new_float()
@@ -612,6 +621,7 @@ if na(curSessionYmd) or activeYmd != curSessionYmd
     array.clear(sigPairs)
     array.clear(sigIsShock)
     array.clear(sigTrendMatch)
+    array.clear(sigInRange)
     array.clear(sigHalfProfit)
     array.clear(sigTimesIst)
     array.clear(sigCeLtp)
@@ -670,7 +680,7 @@ f_hasPriorTrendTargetMet() =>
                 break
     hitPrior
 
-f_sendSupertrendWebhook(string tagId, string eventKey, int strike, string pairCode, bool isShockRow, bool halfProfitMode, string idxTrendStr, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp) =>
+f_sendSupertrendWebhook(string tagId, string eventKey, int strike, string pairCode, bool isShockRow, bool inRangeRow, bool halfProfitMode, string idxTrendStr, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp) =>
     bool   isCeBuy    = pairCode == "CE_BUY+PE_SELL"
     string sideStr    = isCeBuy ? "CE" : "PE"
     string ceSigLabel = isCeBuy ? "BUY" : "SELL"
@@ -683,6 +693,7 @@ f_sendSupertrendWebhook(string tagId, string eventKey, int strike, string pairCo
          ',"tag_id":"' + tagId + '"' +
          ',"signal_event":"' + eventKey + '"' +
          ',"is_shock":' + (isShockRow ? "true" : "false") +
+         ',"within_strike_dist":' + (inRangeRow ? "true" : "false") +
          ',"half_profit_active":' + (halfProfitMode ? "true" : "false") +
          ',"index_trend":"' + idxTrendStr + '"' +
          ',"is_valid":"yes"' +
@@ -704,10 +715,10 @@ f_sendSupertrendWebhook(string tagId, string eventKey, int strike, string pairCo
          ',"entry_price":' + (na(entryPrc) ? "null" : str.tostring(entryPrc, format.mintick)) + '}}'
 
     alert(payload, alert.freq_once_per_bar)
-    f_logInfo("WH_SENT type=supertrend tag=" + tagId + " event=" + eventKey + " halfP=" + str.tostring(halfProfitMode) + " trend=" + idxTrendStr + " shock=" + str.tostring(isShockRow) + " ts=" + tsFull)
+    f_logInfo("WH_SENT type=supertrend tag=" + tagId + " event=" + eventKey + " inRange=" + str.tostring(inRangeRow) + " halfP=" + str.tostring(halfProfitMode) + " trend=" + idxTrendStr + " shock=" + str.tostring(isShockRow) + " ts=" + tsFull)
     true
 
-f_sendXmLevelsWebhook(string tagId, string eventKey, int strike, string pairCode, bool isShockRow, bool halfProfitMode, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3) =>
+f_sendXmLevelsWebhook(string tagId, string eventKey, int strike, string pairCode, bool isShockRow, bool inRangeRow, bool halfProfitMode, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3) =>
     bool   isCeBuy  = pairCode == "CE_BUY+PE_SELL"
     string sideStr  = isCeBuy ? "CE" : "PE"
     string dateOnly = str.format_time(time, "yyyy-MM-dd", IST_TZ)
@@ -726,6 +737,7 @@ f_sendXmLevelsWebhook(string tagId, string eventKey, int strike, string pairCode
          ',"TARGET_LEVELS":"' + tpLevels + '"' +
          ',"STOPLOSS":"' + slLevel + '"' +
          ',"is_shock":' + (isShockRow ? "true" : "false") +
+         ',"within_strike_dist":' + (inRangeRow ? "true" : "false") +
          ',"half_profit_active":' + (halfProfitMode ? "true" : "false") +
          ',"is_valid":"yes"' +
          ',"meta":{"date":"' + dateOnly + '"' +
@@ -741,7 +753,7 @@ f_sendXmLevelsWebhook(string tagId, string eventKey, int strike, string pairCode
          ',"xm_tp3_exact":' + (na(effTp3) ? "null" : str.tostring(effTp3, format.mintick)) + '}}'
 
     alert(payload, alert.freq_once_per_bar)
-    f_logInfo("WH_SENT type=xm_levels tag=" + tagId + " event=" + eventKey + " halfP=" + str.tostring(halfProfitMode) + " tps=" + tpLevels + " sl=" + slLevel + " ts=" + tsFull)
+    f_logInfo("WH_SENT type=xm_levels tag=" + tagId + " event=" + eventKey + " inRange=" + str.tostring(inRangeRow) + " halfP=" + str.tostring(halfProfitMode) + " tps=" + tpLevels + " sl=" + slLevel + " ts=" + tsFull)
     true
 
 f_sendExitWebhook(string tagId, string eventKey, float targetVal, bool halfProfitMode) =>
@@ -756,7 +768,7 @@ f_sendExitWebhook(string tagId, string eventKey, float targetVal, bool halfProfi
     f_logInfo("WH_SENT type=exit tag=" + tagId + " event=" + eventKey + " halfP=" + str.tostring(halfProfitMode) + " target=" + f_intStr(targetVal))
     true
 
-f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, bool trendAligned, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp, float spotOpen, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3, bool canSendWebhook) =>
+f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, bool trendAligned, bool inRangeRow, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp, float spotOpen, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3, bool canSendWebhook) =>
     string fmtIst   = showSecTime ? "HH:mm:ss" : "HH:mm"
     string tsIst    = str.format_time(time, fmtIst, IST_TZ)
     string ymdTag   = str.format_time(time, "yyyyMMdd", IST_TZ)
@@ -792,6 +804,7 @@ f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, bool tre
     array.push(sigPairs,        pairCode)
     array.push(sigIsShock,      isShockRow)
     array.push(sigTrendMatch,   trendAligned)
+    array.push(sigInRange,      inRangeRow)
     array.push(sigHalfProfit,   halfProfitNow)
     array.push(sigTimesIst,     tsIst)
     array.push(sigCeLtp,        cLtp)
@@ -817,16 +830,19 @@ f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, bool tre
     array.push(sigXmTp2,        xmMatchNow ? effXmTp2 : na)
     array.push(sigXmTp3,        xmMatchNow ? effXmTp3 : na)
 
+    if not inRangeRow
+        f_logWarn("DST_BLOCKED tag=" + tagId + " strike=" + str.tostring(strike) + " spot=" + f_numText(spotLtp) + " maxDist=" + str.tostring(maxStrikeDist))
+
     if halfProfitNow
         f_logInfo("HALF_PROFIT_ACTIVE tag=" + tagId + " priorTrendTargetHit=true exitTgt=" + f_intStr(exitTgt))
 
     if canSendWebhook
-        sentSt := f_sendSupertrendWebhook(tagId, eventKey, strike, pairCode, isShockRow, halfProfitNow, idxTrendS, cLtp, pLtp, confPrc, entryPrc, spotLtp)
+        sentSt := f_sendSupertrendWebhook(tagId, eventKey, strike, pairCode, isShockRow, inRangeRow, halfProfitNow, idxTrendS, cLtp, pLtp, confPrc, entryPrc, spotLtp)
         if xmMatchNow
             array.set(sigXmPendingWh, array.size(sigXmPendingWh) - 1, true)
             f_logInfo("XM_DEFERRED_ON_STORE tag=" + tagId + " xmTs=" + str.tostring(xmTs))
     else
-        f_logWarn("WH_SKIPPED type=supertrend tag=" + tagId + " reason=" + f_whSkipReason(isShockRow, isLiveSession, trendAligned))
+        f_logWarn("WH_SKIPPED type=supertrend tag=" + tagId + " reason=" + f_whSkipReason(isShockRow, isLiveSession, trendAligned, inRangeRow))
     sentSt
 
 // Track entry_price touch/cross, lock FIRST XM BUY levels for table, send 1-to-1 XM webhook, and monitor Exit Target
@@ -845,6 +861,8 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
             bool   isShock  = array.get(sigIsShock, k)
             bool   trendOk  = f_whTrendAllowed(pr, niftyLtp, niftyDayOpen)
             array.set(sigTrendMatch, k, trendOk)
+            bool   inRange  = f_strikeWithinDist(stk, niftyLtp, maxStrikeDist)
+            array.set(sigInRange, k, inRange)
             bool   halfP    = array.get(sigHalfProfit, k)
             bool   isCeBuy  = pr == "CE_BUY+PE_SELL"
             float  entryP   = array.get(sigEntryPrice, k)
@@ -870,7 +888,7 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
             bool xmLocked  = array.get(sigXmLocked, k)
             bool xmSent    = array.get(sigXmSent, k)
             bool pendingWh = array.get(sigXmPendingWh, k)
-            bool whAllowed = sendWebhook and isLiveSession and (not isShock or sendShockWh) and trendOk
+            bool whAllowed = f_whAllowed(isShock, isLiveSession, trendOk, inRange)
 
             if sIdx >= 0 and time >= sigTs
                 int   xTs    = isCeBuy ? ceXmTsArr.get(sIdx)    : peXmTsArr.get(sIdx)
@@ -903,7 +921,7 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                         float curT1    = array.get(sigXmTp1, k)
                         float curT2    = array.get(sigXmTp2, k)
                         float curT3    = array.get(sigXmTp3, k)
-                        bool sentXm = f_sendXmLevelsWebhook(tagId, eventKey, stk, pr, isShock, halfP, curTs, curEntry, curSl, curT1, curT2, curT3)
+                        bool sentXm = f_sendXmLevelsWebhook(tagId, eventKey, stk, pr, isShock, inRange, halfP, curTs, curEntry, curSl, curT1, curT2, curT3)
                         if sentXm
                             lastWhBarTime := time
                             array.set(sigXmSent,      k, true)
@@ -918,13 +936,13 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                     float curT1    = array.get(sigXmTp1, k)
                     float curT2    = array.get(sigXmTp2, k)
                     float curT3    = array.get(sigXmTp3, k)
-                    bool sentXm = f_sendXmLevelsWebhook(tagId, eventKey, stk, pr, isShock, halfP, curTs, curEntry, curSl, curT1, curT2, curT3)
+                    bool sentXm = f_sendXmLevelsWebhook(tagId, eventKey, stk, pr, isShock, inRange, halfP, curTs, curEntry, curSl, curT1, curT2, curT3)
                     if sentXm
                         lastWhBarTime := time
                         array.set(sigXmSent,      k, true)
                         array.set(sigXmPendingWh, k, false)
                 else if xmLocked and not xmSent and not whAllowed and time == sigTs
-                    f_logWarn("WH_SKIPPED type=xm_levels tag=" + tagId + " reason=" + f_whSkipReason(isShock, isLiveSession, trendOk))
+                    f_logWarn("WH_SKIPPED type=xm_levels tag=" + tagId + " reason=" + f_whSkipReason(isShock, isLiveSession, trendOk, inRange))
 
             // Internal Exit Target Monitor (<=120: +40, >120 & <=200: +50, >200: +60; 50% profit if prior trend-filtered target met)
             float calcExitTgt = f_calcExitTargetWithMode(entryP, halfP)
@@ -959,7 +977,7 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                             array.set(sigExitPending, k, true)
                             f_logWarn("WH_DEFERRED type=exit tag=" + tagId + " reason=same_bar_throttle")
                     else
-                        f_logWarn("WH_SKIPPED type=exit tag=" + tagId + " reason=" + f_whSkipReason(isShock, isLiveSession, trendOk))
+                        f_logWarn("WH_SKIPPED type=exit tag=" + tagId + " reason=" + f_whSkipReason(isShock, isLiveSession, trendOk, inRange))
 
 bool barAllowed = not requireConf or barstate.isconfirmed
 bool dateMatch  = (istYmd == activeYmd)
@@ -1013,12 +1031,12 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                 float  xmT1       = isCeBuy ? ceXmTp1Arr.get(bestIdx)   : peXmTp1Arr.get(bestIdx)
                 float  xmT2       = isCeBuy ? ceXmTp2Arr.get(bestIdx)   : peXmTp2Arr.get(bestIdx)
                 float  xmT3       = isCeBuy ? ceXmTp3Arr.get(bestIdx)   : peXmTp3Arr.get(bestIdx)
-                bool   whEligible = not bestShock or sendShockWh
                 bool   trendOk    = f_whTrendAllowed(bestPair, niftyLtp, niftyDayOpen)
-                bool   allowWhNow = sendWebhook and isLiveSession and whEligible and trendOk
+                bool   inRange    = f_strikeWithinDist(bestStrike, niftyLtp, maxStrikeDist)
+                bool   allowWhNow = f_whAllowed(bestShock, isLiveSession, trendOk, inRange)
                 sigSeqCounter += 1
-                f_logInfo("PAIR_MATCH seq=" + str.tostring(sigSeqCounter) + " strike=" + str.tostring(bestStrike) + " pair=" + bestPair + " shock=" + str.tostring(bestShock) + " trendOk=" + str.tostring(trendOk) + " allowWh=" + str.tostring(allowWhNow))
-                bool   sentSt     = f_storeSignal(sigSeqCounter, bestStrike, bestPair, bestShock, trendOk, ceLtpArr.get(bestIdx), peLtpArr.get(bestIdx), confPrc, entryPrc, niftyLtp, niftyDayOpen, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
+                f_logInfo("PAIR_MATCH seq=" + str.tostring(sigSeqCounter) + " strike=" + str.tostring(bestStrike) + " pair=" + bestPair + " shock=" + str.tostring(bestShock) + " trendOk=" + str.tostring(trendOk) + " inRange=" + str.tostring(inRange) + " allowWh=" + str.tostring(allowWhNow))
+                bool   sentSt     = f_storeSignal(sigSeqCounter, bestStrike, bestPair, bestShock, trendOk, inRange, ceLtpArr.get(bestIdx), peLtpArr.get(bestIdx), confPrc, entryPrc, niftyLtp, niftyDayOpen, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
                 if sentSt
                     lastWhBarTime := time
     else
@@ -1054,12 +1072,12 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                     float  xmT1       = isCeBuy ? ceXmTp1Arr.get(i)   : peXmTp1Arr.get(i)
                     float  xmT2       = isCeBuy ? ceXmTp2Arr.get(i)   : peXmTp2Arr.get(i)
                     float  xmT3       = isCeBuy ? ceXmTp3Arr.get(i)   : peXmTp3Arr.get(i)
-                    bool   whEligible = not isShock or sendShockWh
                     bool   trendOk    = f_whTrendAllowed(pairCode, niftyLtp, niftyDayOpen)
-                    bool   allowWhNow = sendWebhook and isLiveSession and whEligible and trendOk
+                    bool   inRange    = f_strikeWithinDist(strike, niftyLtp, maxStrikeDist)
+                    bool   allowWhNow = f_whAllowed(isShock, isLiveSession, trendOk, inRange)
                     sigSeqCounter += 1
-                    f_logInfo("PAIR_MATCH seq=" + str.tostring(sigSeqCounter) + " strike=" + str.tostring(strike) + " pair=" + pairCode + " shock=" + str.tostring(isShock) + " trendOk=" + str.tostring(trendOk) + " allowWh=" + str.tostring(allowWhNow))
-                    bool   sentSt     = f_storeSignal(sigSeqCounter, strike, pairCode, isShock, trendOk, ceLtpArr.get(i), peLtpArr.get(i), confPrc, entryPrc, niftyLtp, niftyDayOpen, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
+                    f_logInfo("PAIR_MATCH seq=" + str.tostring(sigSeqCounter) + " strike=" + str.tostring(strike) + " pair=" + pairCode + " shock=" + str.tostring(isShock) + " trendOk=" + str.tostring(trendOk) + " inRange=" + str.tostring(inRange) + " allowWh=" + str.tostring(allowWhNow))
+                    bool   sentSt     = f_storeSignal(sigSeqCounter, strike, pairCode, isShock, trendOk, inRange, ceLtpArr.get(i), peLtpArr.get(i), confPrc, entryPrc, niftyLtp, niftyDayOpen, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
                     if sentSt
                         lastWhBarTime := time
 
@@ -1109,6 +1127,7 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
                 int    rowNum    = offset + 1
                 bool   isShock   = array.get(sigIsShock, idx)
                 bool   trendOk   = array.get(sigTrendMatch, idx)
+                bool   inRange   = array.get(sigInRange, idx)
                 bool   halfP     = array.get(sigHalfProfit, idx)
                 int    stk       = array.get(sigStrikes, idx)
                 string pr        = array.get(sigPairs, idx)
@@ -1118,7 +1137,7 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
                 string idxTrend  = f_indexTrendLabel(spotVal, openVal)
 
                 color  bg        = color.black
-                string prTag     = (filterWhByTrend and not trendOk ? " [FLT]" : "") + (halfP ? " [1/2P]" : "")
+                string prTag     = (filterWhByTrend and not trendOk ? " [FLT]" : "") + (not inRange ? " [DST]" : "") + (halfP ? " [1/2P]" : "")
                 string prLabel   = (isShock ? pr + " [SHK]" : pr) + prTag
                 float  ceVal     = array.get(sigCeLtp, idx)
                 float  peVal     = array.get(sigPeLtp, idx)
@@ -1131,7 +1150,7 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
                 float  xT3Val    = array.get(sigXmTp3, idx)
 
                 color  idxTrTxt  = trDir == 1 ? color.lime : trDir == -1 ? color.red : color.silver
-                color  pairTxt   = isShock ? color.orange : (filterWhByTrend and not trendOk ? color.purple : (pr == "CE_BUY+PE_SELL" ? color.lime : color.red))
+                color  pairTxt   = isShock ? color.orange : (not inRange ? color.gray : (filterWhByTrend and not trendOk ? color.purple : (pr == "CE_BUY+PE_SELL" ? color.lime : color.red)))
 
                 string tIst      = array.get(sigTimesIst, idx)
                 string hitIst    = array.get(sigEntryHitIst, idx)
