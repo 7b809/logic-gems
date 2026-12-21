@@ -1,0 +1,386 @@
+//@version=5
+indicator("XM-TradeEdge Monitor", overlay=true, max_bars_back=2000)
+
+// ─────────────────────────────────────────────────────────────
+// Inputs
+// Expiry is hardcoded as 261222 in the 32 strike symbols below.
+// ─────────────────────────────────────────────────────────────
+grpSym = "Symbols & Strikes"
+niftySym   = input.string("NSE:NIFTY", "NIFTY Index Symbol", group=grpSym)
+strikeStep = input.int(100, "Strike Step", minval=100, group=grpSym)
+baseStrike = input.int(25000, "Base Strike (Index 0)", group=grpSym)
+
+grpXm = "XM-TradeEdgePro Signal + SL/TP Settings"
+xmSens              = input.float(5.0, "Sensitivity", minval=0.1, step=0.1, group=grpXm)
+xmStrongOnly        = input.bool(false, "Strong signals only", group=grpXm)
+xmConsFilter        = input.bool(false, "Consolidation signals filter", group=grpXm)
+xmHighVolOnly       = input.bool(false, "High volume signals only", group=grpXm)
+xmShowEMA           = input.bool(true, "Show EMA Trend (classification)", group=grpXm)
+xmEmaLen            = input.int(200, "EMA Length", minval=1, group=grpXm)
+xmAtrLen            = input.int(200, "EMA Trend ATR Length", minval=1, group=grpXm)
+xmAtrBandMult       = input.float(2.0, "EMA Trend ATR Multiplier", minval=0.1, step=0.1, group=grpXm)
+xmTrendCloudPeriod  = input.string("New", "Trend Cloud Period", options=["Short term", "Long term", "New"], group=grpXm)
+xmSignalsTrendCloud = input.bool(false, "Trend only signals", group=grpXm)
+
+xmSlMode       = input.string("ATR + Swing Buffer", "Stop-Loss Mode", options=["ATR + Swing Buffer", "ATR Band Only", "SuperTrend Anchored"], group=grpXm)
+xmSlAtrLen     = input.int(14, "SL ATR Length", minval=1, group=grpXm)
+xmSlAtrMult    = input.float(2.8, "SL ATR Multiplier", minval=0.1, step=0.1, group=grpXm)
+xmSwingLb      = input.int(8, "Swing Lookback Bars (for SL)", minval=1, group=grpXm)
+xmSwingPad     = input.float(0.5, "Swing Extra ATR Pad", minval=0.0, step=0.1, group=grpXm)
+xmStPad        = input.float(0.5, "SuperTrend Extra ATR Pad", minval=0.0, step=0.1, group=grpXm)
+xmTpFixedRisk  = input.bool(false, "Keep TP Targets on Base ATR Risk", group=grpXm)
+xmTpBaseMult   = input.float(2.2, "Base Risk ATR Mult", minval=0.1, step=0.1, group=grpXm)
+xmShiftBuy     = input.bool(true, "Move Buy Entry to Initial SL & Recalc", group=grpXm)
+xmRecalcMult   = input.float(1.5, "Recalculated SL ATR Mult", minval=0.1, step=0.1, group=grpXm)
+xmRecalcBase   = input.bool(true, "Use Base Risk Unit for Recalculated Targets", group=grpXm)
+xmMultTp1      = input.float(1.0, "TP1 Multiplier", minval=0.0, step=0.1, group=grpXm)
+xmMultTp2      = input.float(2.0, "TP2 Multiplier", minval=0.0, step=0.1, group=grpXm)
+xmMultTp3      = input.float(3.0, "TP3 Multiplier", minval=0.0, step=0.1, group=grpXm)
+
+xmEnableVpRange = input.bool(true, "Enable Original VP Range Entry/SL Routing", group=grpXm)
+xmVpSlBuffer    = input.float(0.25, "VP SL Buffer Beyond VA Edge (ATR Mult)", minval=0.0, step=0.05, group=grpXm)
+xmVpLookback    = input.int(100, "VP Lookback Bars", minval=20, maxval=500, group=grpXm)
+xmVpRows        = input.int(24, "VP Rows", minval=10, maxval=100, group=grpXm)
+xmVpVaPct       = input.float(70.0, "VP Value Area %", minval=50, maxval=95, step=5, group=grpXm)
+xmVpAccurate    = input.bool(true, "VP Accurate Volume Distribution", group=grpXm)
+
+grpTbl = "Table Display"
+tblPosOpt   = input.string("bottom_right", "Table Position", options=["bottom_right", "top_right", "top_left", "bottom_left"], group=grpTbl)
+tblSizeOpt  = input.string("small", "Table Text Size", options=["tiny", "small", "normal"], group=grpTbl)
+showSecTime = input.bool(false, "Show Seconds in Signal Time", group=grpTbl)
+requireConf = input.bool(true, "Lock Signals on Confirmed Bars Only", group=grpTbl)
+
+string IST_TZ = "Asia/Kolkata"
+int NUM_STRIKES = 16
+
+// ─────────────────────────────────────────────────────────────
+// XM-TradeEdgePro Helpers
+// ─────────────────────────────────────────────────────────────
+f_num(float v) =>
+    na(v) ? "—" : str.tostring(v, format.mintick)
+
+f_tpStr(float t1, float t2, float t3) =>
+    na(t1) and na(t2) and na(t3) ? "—" : f_num(t1) + "/" + f_num(t2) + "/" + f_num(t3)
+
+f_fmtTime(int ts) =>
+    na(ts) ? "—" : str.format_time(ts, showSecTime ? "HH:mm:ss" : "HH:mm", IST_TZ)
+
+f_txtSize(string s) =>
+    s == "small" ? size.small : s == "normal" ? size.normal : size.tiny
+
+f_tblPos(string p) =>
+    p == "top_right"   ? position.top_right :
+     p == "top_left"    ? position.top_left :
+     p == "bottom_left" ? position.bottom_left :
+     position.bottom_right
+
+f_xmSupertrend(float src, float factor, int len) =>
+    float atrVal = ta.atr(len)
+    float ub = src + factor * atrVal
+    float lb = src - factor * atrVal
+    float prevLb = nz(lb[1])
+    float prevUb = nz(ub[1])
+    lb := lb > prevLb or close[1] < prevLb ? lb : prevLb
+    ub := ub < prevUb or close[1] > prevUb ? ub : prevUb
+    int d = na
+    float st = na
+    float prevSt = st[1]
+    if prevSt == prevUb
+        d := close > ub ? 1 : -1
+    else
+        d := close < lb ? -1 : 1
+    st := d == 1 ? lb : d == -1 ? ub : na
+
+f_xmCalcVpProfile(int lookback, int rows, float vaPct, bool accurate) =>
+    int lb = math.min(lookback, bar_index + 1)
+    float rhi = high
+    float rlo = low
+    for i = 1 to lb - 1
+        rhi := math.max(rhi, nz(high[i], rhi))
+        rlo := math.min(rlo, nz(low[i], rlo))
+    float bsz = math.max((rhi - rlo) / rows, syminfo.mintick)
+    float[] vb = array.new_float(rows, 0.0)
+    float raw_vol_sum = 0.0
+    for i = 0 to lb - 1
+        raw_vol_sum += nz(volume[i])
+    for i = 0 to lb - 1
+        float bh = nz(high[i], close)
+        float bl = nz(low[i], close)
+        float rng = bh - bl
+        float v = raw_vol_sum > 0 ? nz(volume[i]) : math.max(rng, syminfo.mintick)
+        if v > 0
+            if accurate and rng > 0
+                for r = 0 to rows - 1
+                    float row_lo = rlo + r * bsz
+                    float row_hi = row_lo + bsz
+                    float ov = math.min(bh, row_hi) - math.max(bl, row_lo)
+                    if ov > 0
+                        array.set(vb, r, array.get(vb, r) + v * (ov / rng))
+            else
+                float tp = (bh + bl + nz(close[i])) / 3.0
+                int idx = math.max(0, math.min(rows - 1, int(math.floor((tp - rlo) / bsz))))
+                array.set(vb, idx, array.get(vb, idx) + v)
+    float mvol = array.max(vb)
+    int poc_i = array.indexof(vb, mvol)
+    float poc_p = rlo + (poc_i + 0.5) * bsz
+    float tgt = array.sum(vb) * (vaPct / 100.0)
+    float acc = mvol
+    int ui = poc_i
+    int di = poc_i
+    while acc < tgt
+        float uv = ui < rows - 1 ? array.get(vb, ui + 1) : 0.0
+        float dv = di > 0 ? array.get(vb, di - 1) : 0.0
+        if uv + dv == 0.0
+            break
+        if uv >= dv
+            ui += 1
+            acc += uv
+        else
+            di -= 1
+            acc += dv
+    float vah_p = rlo + (ui + 1) * bsz
+    float val_p = rlo + di * bsz
+    [poc_p, vah_p, val_p]
+
+f_xmLegBundle() =>
+    float xmStVal = f_xmSupertrend(ohlc4, xmSens, 10)
+    float xmEma150 = ta.ema(close, 150)
+    float xmEma250 = ta.ema(close, 250)
+    [_, _, xmAdx] = ta.dmi(14, 14)
+    bool xmConsOk = xmAdx > 20
+    float xmStrongFilter = ta.ema(close, 200)
+    float xmVolEma25 = ta.ema(volume, 25)
+    float xmVolEma26 = ta.ema(volume, 26)
+    bool xmVolOk = not na(xmVolEma26) and xmVolEma26 != 0 and (xmVolEma25 - xmVolEma26) / xmVolEma26 > 0
+
+    float xmTrendCloud = f_xmSupertrend(ohlc4, xmTrendCloudPeriod == "Long term" ? 7 : 4, 10)
+    bool xmBull = ta.crossover(close, xmStVal) and
+         (xmStrongOnly ? close > xmStrongFilter : true) and
+         (xmConsFilter ? xmConsOk : true) and
+         (xmHighVolOnly ? xmVolOk : true) and
+         (xmSignalsTrendCloud ? (xmTrendCloudPeriod == "New" ? xmEma150 > xmEma250 : close > xmTrendCloud) : true)
+
+    float xmEmaTrend = xmShowEMA ? ta.ema(close, xmEmaLen) : na
+    float xmAtrTrend = xmShowEMA ? ta.atr(xmAtrLen) * xmAtrBandMult : na
+    var float xmAtrBandTrend = na
+    var int xmTrendState = 0
+    if xmShowEMA
+        if na(xmAtrBandTrend)
+            xmAtrBandTrend := close > xmEmaTrend ? xmEmaTrend - xmAtrTrend : xmEmaTrend + xmAtrTrend
+            xmTrendState := close > xmEmaTrend ? 1 : -1
+        if xmTrendState == 1
+            xmAtrBandTrend := xmEmaTrend - xmAtrTrend
+            if close < xmAtrBandTrend
+                xmTrendState := -1
+        else
+            xmAtrBandTrend := xmEmaTrend + xmAtrTrend
+            if close > xmAtrBandTrend
+                xmTrendState := 1
+
+    bool xmBullTrend = xmTrendState == 1
+    bool xmStandardBuy = xmBull and not xmBullTrend
+
+    float xmVpPoc = na
+    float xmVpVal = na
+    float xmVpRhi = na
+    float xmVpRlo = na
+    if xmEnableVpRange and xmBull
+        [pPoc, pVah, pVal] = f_xmCalcVpProfile(xmVpLookback, xmVpRows, xmVpVaPct, xmVpAccurate)
+        xmVpPoc := pPoc
+        xmVpVal := pVal
+        xmVpRhi := pVah
+        xmVpRlo := pVal
+
+    bool xmInVpRange = not na(xmVpRlo) and not na(xmVpRhi) and close >= xmVpRlo and close <= xmVpRhi
+    bool xmApplyVpBull = xmEnableVpRange and xmBull and xmInVpRange and not na(xmVpPoc) and not na(xmVpVal)
+
+    float xmAtrSl = ta.atr(xmSlAtrLen)
+    float xmSwingLow = ta.lowest(low, xmSwingLb)
+    float xmRawStop = switch xmSlMode
+        "ATR Band Only" => low - xmSlAtrMult * xmAtrSl
+        "SuperTrend Anchored" => math.min(low - xmSlAtrMult * xmAtrSl, nz(xmStVal, low - xmSlAtrMult * xmAtrSl) - xmStPad * xmAtrSl)
+        => math.min(low - xmSlAtrMult * xmAtrSl, xmSwingLow - xmSwingPad * xmAtrSl)
+
+    bool xmApplyShift = not xmApplyVpBull and xmShiftBuy and xmStandardBuy
+    float xmShiftEntry = xmApplyShift ? xmRawStop : close
+    float xmRecalcSl = xmShiftEntry - xmRecalcMult * xmAtrSl
+    float xmBaseRisk = xmTpFixedRisk ? xmTpBaseMult * xmAtrSl : math.max(math.abs(close - xmRawStop), syminfo.mintick)
+    float xmRecalcRisk = xmRecalcBase ? xmBaseRisk : math.max(math.abs(xmShiftEntry - xmRecalcSl), syminfo.mintick)
+    float xmVpEntry = xmVpPoc
+    float xmVpStop = xmVpVal - xmVpSlBuffer * xmAtrSl
+    float xmVpRisk = xmRecalcBase ? xmBaseRisk : math.max(math.abs(xmVpEntry - xmVpStop), syminfo.mintick)
+
+    float effEntry = xmApplyVpBull ? xmVpEntry : (xmApplyShift ? xmShiftEntry : close)
+    float effSl    = xmApplyVpBull ? xmVpStop  : (xmApplyShift ? xmRecalcSl   : xmRawStop)
+    float effRisk  = xmApplyVpBull ? xmVpRisk  : (xmApplyShift ? xmRecalcRisk : xmBaseRisk)
+    float tp1      = effEntry + effRisk * xmMultTp1
+    float tp2      = effEntry + effRisk * xmMultTp2
+    float tp3      = effEntry + effRisk * xmMultTp3
+
+    int sigFlag = xmBull ? 1 : 0
+    [sigFlag, effEntry, effSl, tp1, tp2, tp3]
+
+f_getLeg(simple string sym) =>
+    request.security(
+         sym,
+         timeframe.period,
+         f_xmLegBundle(),
+         gaps = barmerge.gaps_off,
+         lookahead = barmerge.lookahead_off,
+         ignore_invalid_symbol = true
+     )
+
+// ─────────────────────────────────────────────────────────────
+// NIFTY Spot & 16 CE/PE Strikes (25000 .. 26500)
+// ─────────────────────────────────────────────────────────────
+float niftySpot = request.security(
+     niftySym,
+     timeframe.period,
+     close,
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_off,
+     ignore_invalid_symbol = true
+ )
+
+[c00_s, c00_e, c00_sl, c00_t1, c00_t2, c00_t3] = f_getLeg("NSE:NIFTY261222C25000")
+[c01_s, c01_e, c01_sl, c01_t1, c01_t2, c01_t3] = f_getLeg("NSE:NIFTY261222C25100")
+[c02_s, c02_e, c02_sl, c02_t1, c02_t2, c02_t3] = f_getLeg("NSE:NIFTY261222C25200")
+[c03_s, c03_e, c03_sl, c03_t1, c03_t2, c03_t3] = f_getLeg("NSE:NIFTY261222C25300")
+[c04_s, c04_e, c04_sl, c04_t1, c04_t2, c04_t3] = f_getLeg("NSE:NIFTY261222C25400")
+[c05_s, c05_e, c05_sl, c05_t1, c05_t2, c05_t3] = f_getLeg("NSE:NIFTY261222C25500")
+[c06_s, c06_e, c06_sl, c06_t1, c06_t2, c06_t3] = f_getLeg("NSE:NIFTY261222C25600")
+[c07_s, c07_e, c07_sl, c07_t1, c07_t2, c07_t3] = f_getLeg("NSE:NIFTY261222C25700")
+[c08_s, c08_e, c08_sl, c08_t1, c08_t2, c08_t3] = f_getLeg("NSE:NIFTY261222C25800")
+[c09_s, c09_e, c09_sl, c09_t1, c09_t2, c09_t3] = f_getLeg("NSE:NIFTY261222C25900")
+[c10_s, c10_e, c10_sl, c10_t1, c10_t2, c10_t3] = f_getLeg("NSE:NIFTY261222C26000")
+[c11_s, c11_e, c11_sl, c11_t1, c11_t2, c11_t3] = f_getLeg("NSE:NIFTY261222C26100")
+[c12_s, c12_e, c12_sl, c12_t1, c12_t2, c12_t3] = f_getLeg("NSE:NIFTY261222C26200")
+[c13_s, c13_e, c13_sl, c13_t1, c13_t2, c13_t3] = f_getLeg("NSE:NIFTY261222C26300")
+[c14_s, c14_e, c14_sl, c14_t1, c14_t2, c14_t3] = f_getLeg("NSE:NIFTY261222C26400")
+[c15_s, c15_e, c15_sl, c15_t1, c15_t2, c15_t3] = f_getLeg("NSE:NIFTY261222C26500")
+
+[p00_s, p00_e, p00_sl, p00_t1, p00_t2, p00_t3] = f_getLeg("NSE:NIFTY261222P25000")
+[p01_s, p01_e, p01_sl, p01_t1, p01_t2, p01_t3] = f_getLeg("NSE:NIFTY261222P25100")
+[p02_s, p02_e, p02_sl, p02_t1, p02_t2, p02_t3] = f_getLeg("NSE:NIFTY261222P25200")
+[p03_s, p03_e, p03_sl, p03_t1, p03_t2, p03_t3] = f_getLeg("NSE:NIFTY261222P25300")
+[p04_s, p04_e, p04_sl, p04_t1, p04_t2, p04_t3] = f_getLeg("NSE:NIFTY261222P25400")
+[p05_s, p05_e, p05_sl, p05_t1, p05_t2, p05_t3] = f_getLeg("NSE:NIFTY261222P25500")
+[p06_s, p06_e, p06_sl, p06_t1, p06_t2, p06_t3] = f_getLeg("NSE:NIFTY261222P25600")
+[p07_s, p07_e, p07_sl, p07_t1, p07_t2, p07_t3] = f_getLeg("NSE:NIFTY261222P25700")
+[p08_s, p08_e, p08_sl, p08_t1, p08_t2, p08_t3] = f_getLeg("NSE:NIFTY261222P25800")
+[p09_s, p09_e, p09_sl, p09_t1, p09_t2, p09_t3] = f_getLeg("NSE:NIFTY261222P25900")
+[p10_s, p10_e, p10_sl, p10_t1, p10_t2, p10_t3] = f_getLeg("NSE:NIFTY261222P26000")
+[p11_s, p11_e, p11_sl, p11_t1, p11_t2, p11_t3] = f_getLeg("NSE:NIFTY261222P26100")
+[p12_s, p12_e, p12_sl, p12_t1, p12_t2, p12_t3] = f_getLeg("NSE:NIFTY261222P26200")
+[p13_s, p13_e, p13_sl, p13_t1, p13_t2, p13_t3] = f_getLeg("NSE:NIFTY261222P26300")
+[p14_s, p14_e, p14_sl, p14_t1, p14_t2, p14_t3] = f_getLeg("NSE:NIFTY261222P26400")
+[p15_s, p15_e, p15_sl, p15_t1, p15_t2, p15_t3] = f_getLeg("NSE:NIFTY261222P26500")
+
+ceSigArr = array.from(c00_s,  c01_s,  c02_s,  c03_s,  c04_s,  c05_s,  c06_s,  c07_s,  c08_s,  c09_s,  c10_s,  c11_s,  c12_s,  c13_s,  c14_s,  c15_s)
+ceEntArr = array.from(c00_e,  c01_e,  c02_e,  c03_e,  c04_e,  c05_e,  c06_e,  c07_e,  c08_e,  c09_e,  c10_e,  c11_e,  c12_e,  c13_e,  c14_e,  c15_e)
+ceSlArr  = array.from(c00_sl, c01_sl, c02_sl, c03_sl, c04_sl, c05_sl, c06_sl, c07_sl, c08_sl, c09_sl, c10_sl, c11_sl, c12_sl, c13_sl, c14_sl, c15_sl)
+ceT1Arr  = array.from(c00_t1, c01_t1, c02_t1, c03_t1, c04_t1, c05_t1, c06_t1, c07_t1, c08_t1, c09_t1, c10_t1, c11_t1, c12_t1, c13_t1, c14_t1, c15_t1)
+ceT2Arr  = array.from(c00_t2, c01_t2, c02_t2, c03_t2, c04_t2, c05_t2, c06_t2, c07_t2, c08_t2, c09_t2, c10_t2, c11_t2, c12_t2, c13_t2, c14_t2, c15_t2)
+ceT3Arr  = array.from(c00_t3, c01_t3, c02_t3, c03_t3, c04_t3, c05_t3, c06_t3, c07_t3, c08_t3, c09_t3, c10_t3, c11_t3, c12_t3, c13_t3, c14_t3, c15_t3)
+
+peSigArr = array.from(p00_s,  p01_s,  p02_s,  p03_s,  p04_s,  p05_s,  p06_s,  p07_s,  p08_s,  p09_s,  p10_s,  p11_s,  p12_s,  p13_s,  p14_s,  p15_s)
+peEntArr = array.from(p00_e,  p01_e,  p02_e,  p03_e,  p04_e,  p05_e,  p06_e,  p07_e,  p08_e,  p09_e,  p10_e,  p11_e,  p12_e,  p13_e,  p14_e,  p15_e)
+peSlArr  = array.from(p00_sl, p01_sl, p02_sl, p03_sl, p04_sl, p05_sl, p06_sl, p07_sl, p08_sl, p09_sl, p10_sl, p11_sl, p12_sl, p13_sl, p14_sl, p15_sl)
+peT1Arr  = array.from(p00_t1, p01_t1, p02_t1, p03_t1, p04_t1, p05_t1, p06_t1, p07_t1, p08_t1, p09_t1, p10_t1, p11_t1, p12_t1, p13_t1, p14_t1, p15_t1)
+peT2Arr  = array.from(p00_t2, p01_t2, p02_t2, p03_t2, p04_t2, p05_t2, p06_t2, p07_t2, p08_t2, p09_t2, p10_t2, p11_t2, p12_t2, p13_t2, p14_t2, p15_t2)
+peT3Arr  = array.from(p00_t3, p01_t3, p02_t3, p03_t3, p04_t3, p05_t3, p06_t3, p07_t3, p08_t3, p09_t3, p10_t3, p11_t3, p12_t3, p13_t3, p14_t3, p15_t3)
+
+// ─────────────────────────────────────────────────────────────
+// Per-Strike Latest CE & PE Signal Memory (all 16 strikes)
+// ─────────────────────────────────────────────────────────────
+var float[]  lastCeEntry = array.new_float(NUM_STRIKES, na)
+var float[]  lastCeSl    = array.new_float(NUM_STRIKES, na)
+var string[] lastCeTps   = array.new_string(NUM_STRIKES, "—")
+var int[]    lastCeTime  = array.new_int(NUM_STRIKES, na)
+var float[]  lastCeSpot  = array.new_float(NUM_STRIKES, na)
+
+var float[]  lastPeEntry = array.new_float(NUM_STRIKES, na)
+var float[]  lastPeSl    = array.new_float(NUM_STRIKES, na)
+var string[] lastPeTps   = array.new_string(NUM_STRIKES, "—")
+var int[]    lastPeTime  = array.new_int(NUM_STRIKES, na)
+var float[]  lastPeSpot  = array.new_float(NUM_STRIKES, na)
+
+bool barOk = not requireConf or barstate.isconfirmed
+
+if barOk
+    for i = 0 to NUM_STRIKES - 1
+        if array.get(ceSigArr, i) == 1
+            array.set(lastCeEntry, i, array.get(ceEntArr, i))
+            array.set(lastCeSl,    i, array.get(ceSlArr,  i))
+            array.set(lastCeTps,   i, f_tpStr(array.get(ceT1Arr, i), array.get(ceT2Arr, i), array.get(ceT3Arr, i)))
+            array.set(lastCeTime,  i, time)
+            array.set(lastCeSpot,  i, niftySpot)
+
+        if array.get(peSigArr, i) == 1
+            array.set(lastPeEntry, i, array.get(peEntArr, i))
+            array.set(lastPeSl,    i, array.get(peSlArr,  i))
+            array.set(lastPeTps,   i, f_tpStr(array.get(peT1Arr, i), array.get(peT2Arr, i), array.get(peT3Arr, i)))
+            array.set(lastPeTime,  i, time)
+            array.set(lastPeSpot,  i, niftySpot)
+
+// ─────────────────────────────────────────────────────────────
+// All-Strikes Table (10 cols: Strike + 4 CE + 4 PE + NIFTY Spot)
+// ─────────────────────────────────────────────────────────────
+var table allTbl = table.new(
+     f_tblPos(tblPosOpt),
+     10,
+     NUM_STRIKES + 2,
+     bgcolor = color.new(color.black, 12),
+     frame_width = 1,
+     frame_color = color.gray,
+     border_width = 1,
+     border_color = color.gray
+ )
+
+if barstate.islast
+    string tSize = f_txtSize(tblSizeOpt)
+    table.clear(allTbl, 0, 0, 9, NUM_STRIKES + 1)
+
+    int atmStrike = na(niftySpot) ? -1 : int(math.round(niftySpot / strikeStep) * strikeStep)
+
+    // Title Banner
+    string banner = "XM-TradeEdgePro All Strikes (261222) | Live NIFTY: " + f_num(niftySpot) + (atmStrike > 0 ? " | ATM: " + str.tostring(atmStrike) : "")
+    table.cell(allTbl, 0, 0, banner, text_color=color.white, bgcolor=color.new(color.navy, 0), text_size=tSize, text_halign=text.align_center)
+    table.merge_cells(allTbl, 0, 0, 9, 0)
+
+    // Headers: Strike | 4 CE | 4 PE | NIFTY Spot
+    table.cell(allTbl, 0, 1, "Strike",     text_color=color.white, bgcolor=color.new(color.blue, 15),   text_size=tSize)
+    table.cell(allTbl, 1, 1, "CE Entry",   text_color=color.white, bgcolor=color.new(color.green, 20),  text_size=tSize)
+    table.cell(allTbl, 2, 1, "CE SL",      text_color=color.white, bgcolor=color.new(color.maroon, 15), text_size=tSize)
+    table.cell(allTbl, 3, 1, "CE Targets", text_color=color.white, bgcolor=color.new(color.teal, 15),   text_size=tSize)
+    table.cell(allTbl, 4, 1, "CE Time",    text_color=color.white, bgcolor=color.new(color.green, 40),  text_size=tSize)
+    table.cell(allTbl, 5, 1, "PE Entry",   text_color=color.white, bgcolor=color.new(color.orange, 20), text_size=tSize)
+    table.cell(allTbl, 6, 1, "PE SL",      text_color=color.white, bgcolor=color.new(color.red, 20),    text_size=tSize)
+    table.cell(allTbl, 7, 1, "PE Targets", text_color=color.white, bgcolor=color.new(color.purple, 20), text_size=tSize)
+    table.cell(allTbl, 8, 1, "PE Time",    text_color=color.white, bgcolor=color.new(color.orange, 40), text_size=tSize)
+    table.cell(allTbl, 9, 1, "NIFTY Spot", text_color=color.white, bgcolor=color.new(color.gray, 25),   text_size=tSize)
+
+    for i = 0 to NUM_STRIKES - 1
+        int rowIdx = i + 2
+        int stk    = baseStrike + i * strikeStep
+        bool isAtm = (stk == atmStrike)
+        color bg   = isAtm ? color.new(color.blue, 68) : (i % 2 == 0 ? color.new(color.black, 15) : color.new(color.gray, 84))
+
+        int   ceTs = array.get(lastCeTime, i)
+        int   peTs = array.get(lastPeTime, i)
+        float ceSp = array.get(lastCeSpot, i)
+        float peSp = array.get(lastPeSpot, i)
+
+        float spotAtSig = na(ceSp) ? peSp : (na(peSp) ? ceSp : (nz(ceTs) >= nz(peTs) ? ceSp : peSp))
+        string stkLabel = isAtm ? str.tostring(stk) + " ATM" : str.tostring(stk)
+
+        table.cell(allTbl, 0, rowIdx, stkLabel,                        text_color=isAtm ? color.yellow : color.white, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
+        table.cell(allTbl, 1, rowIdx, f_num(array.get(lastCeEntry, i)), text_color=color.lime,   bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 2, rowIdx, f_num(array.get(lastCeSl, i)),    text_color=color.red,    bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 3, rowIdx, array.get(lastCeTps, i),           text_color=color.aqua,   bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 4, rowIdx, f_fmtTime(ceTs),                   text_color=color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
+        table.cell(allTbl, 5, rowIdx, f_num(array.get(lastPeEntry, i)), text_color=color.orange, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 6, rowIdx, f_num(array.get(lastPeSl, i)),    text_color=color.red,    bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 7, rowIdx, array.get(lastPeTps, i),           text_color=color.yellow, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+        table.cell(allTbl, 8, rowIdx, f_fmtTime(peTs),                   text_color=color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
+        table.cell(allTbl, 9, rowIdx, f_num(spotAtSig),                  text_color=color.white,  bgcolor=bg, text_size=tSize, text_halign=text.align_right)
