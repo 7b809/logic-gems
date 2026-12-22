@@ -2,9 +2,10 @@
 indicator("Adv Supertrend Pair Monitor — XM-TradeEdgePro Exact", overlay=true, max_bars_back=2000)
 
 // ─────────────────────────────────────────────────────────────
-// Expiry is hardcoded as 261222 in all symbols below.
-// Change 261222 in the 32 request.security() symbols to use
-// a different expiry.
+// ⚠️ WEEKLY EXPIRY UPDATE REMINDER:
+// Expiry is currently hardcoded as 261222 in all 32 symbols below.
+// Update 261222 -> 261229 (or next weekly expiry YYMMDD) every week
+// across the 32 request.security() calls and webhook payload strings.
 // ─────────────────────────────────────────────────────────────
 
 grpSt      = "Supertrend (Reference Signal Logic)"
@@ -19,11 +20,19 @@ slAtrMult = input.float(1.5, "SL ATR Multiplier", minval=0.1, step=0.1, group=gr
 slPct     = input.float(1.0, "SL Percent (%)", minval=0.01, step=0.1, group=grpSl)
 slTicks   = input.int(50, "SL Fixed Ticks", minval=1, group=grpSl)
 
-grpEntry       = "Entry Model (Recommended)"
-entryModel     = input.string("Risk-Budgeted Blend", "Entry Formula", options=["Risk-Budgeted Blend", "ATR Pullback", "Confirm-Only"], group=grpEntry)
-entryWeight    = input.float(0.1442, "Blend Weight (0=Conf, 1=SL)", minval=0.0, maxval=1.0, step=0.05, group=grpEntry)
-entryAtrMult   = input.float(0.35, "ATR Pullback Mult", minval=0.0, maxval=3.0, step=0.05, group=grpEntry)
-capEntryToConf = input.bool(true, "Cap Entry <= Confirmed Price", group=grpEntry)
+grpEntry           = "Entry Model (Recommended)"
+entryModel         = input.string("Risk-Budgeted Blend", "Entry Formula", options=["Risk-Budgeted Blend", "ATR Pullback", "Confirm-Only"], group=grpEntry)
+entryWeight        = input.float(0.1442, "Blend Weight (0=Conf, 1=SL)", minval=0.0, maxval=1.0, step=0.05, group=grpEntry)
+entryAtrMult       = input.float(0.35, "ATR Pullback Mult", minval=0.0, maxval=3.0, step=0.05, group=grpEntry)
+capEntryToConf     = input.bool(true, "Cap Entry <= Confirmed Price", group=grpEntry)
+roundUpEntryThresh = input.float(30.0, "Round Up Entry to Integer Below (0 = Off)", minval=0.0, step=5.0, group=grpEntry)
+
+grpExpiry       = "Expiry Warning (Update Weekly)"
+enableExpWarn   = input.bool(true, "Show Expiry Warning Box After Cutoff", group=grpExpiry)
+currentExpiry   = input.string("261222", "Current Expiry (YYMMDD) — update weekly", group=grpExpiry)
+nextExpiry      = input.string("261229", "Next Expiry (YYMMDD) — update weekly", group=grpExpiry)
+expiryCutoffHr  = input.int(16, "Warning Hour IST (16 = 4:00 PM)", minval=0, maxval=23, group=grpExpiry)
+expiryCutoffMin = input.int(0, "Warning Minute IST", minval=0, maxval=59, group=grpExpiry)
 
 grpXm = "XM-TradeEdgePro Original Signal + SL/TP Settings"
 xmSens              = input.float(5.0, "Sensitivity", minval=0.1, step=0.1, group=grpXm)
@@ -132,6 +141,10 @@ f_whSkipReason(bool isShockRow, bool liveSess, bool trendOk, bool inRange) =>
      not inRange ? "strike_distance_exceeded" :
      "none"
 
+// Parse YYMMDD expiry string into YYYYMMDD integer for IST date comparison
+f_expiryYmdFromCode(string code) =>
+    str.length(code) == 6 ? (20000000 + int(nz(str.tonumber(code), 0))) : na
+
 // ─────────────────────────────────────────────────────────────
 // Reference Supertrend + XM-TradeEdgePro BUY SL/TP Helpers
 // ─────────────────────────────────────────────────────────────
@@ -168,6 +181,8 @@ f_calcEntryPrice(float confPrice, float slPrice, float atrVal) =>
             entry := na(slPrice) ? confPrice : (1.0 - entryWeight) * confPrice + entryWeight * slPrice
         if capEntryToConf and not na(entry)
             entry := math.min(entry, confPrice)
+        if roundUpEntryThresh > 0.0 and not na(entry) and entry < roundUpEntryThresh
+            entry := math.ceil(entry)
     entry
 
 f_calcExitTargetBase(float entryPrc) =>
@@ -184,6 +199,15 @@ f_calcExitTargetWithMode(float entryPrc, bool halfProfit) =>
         float profit = baseTgt - entryPrc
         float adjProfit = halfProfit ? (profit * 0.5) : profit
         entryPrc + adjProfit
+
+f_calcExitTargetCapped(float entryPrc, bool halfProfit, float xmTp3Val) =>
+    float modeTgt = f_calcExitTargetWithMode(entryPrc, halfProfit)
+    if na(modeTgt)
+        na
+    else if not na(xmTp3Val) and modeTgt > xmTp3Val
+        xmTp3Val
+    else
+        modeTgt
 
 f_halfProfitLevel(float entryPrc, float tpVal) =>
     if na(entryPrc) or na(tpVal)
@@ -473,6 +497,7 @@ float niftyLtp = request.security(
 
 // ─────────────────────────────────────────────────────────────
 // Fetch 16 CE strikes and 16 PE strikes (25000 to 26500)
+// ⚠️ UPDATE 261222 -> 261229 (next weekly expiry) EVERY WEEK
 // ─────────────────────────────────────────────────────────────
 [ce00_ltp, ce00_tr, ce00_fb, ce00_fs, ce00_bn, ce00_sn, ce00_sl, ce00_ts, ce00_bp, ce00_bsl, ce00_batr, ce00_xts, ce00_xtse, ce00_xsl, ce00_xt1, ce00_xt2, ce00_xt3] = getStrikeData("NSE:NIFTY261222C25000")
 [ce01_ltp, ce01_tr, ce01_fb, ce01_fs, ce01_bn, ce01_sn, ce01_sl, ce01_ts, ce01_bp, ce01_bsl, ce01_batr, ce01_xts, ce01_xtse, ce01_xsl, ce01_xt1, ce01_xt2, ce01_xt3] = getStrikeData("NSE:NIFTY261222C25100")
@@ -546,6 +571,13 @@ bool inTimeShockWin = markOpeningShock and (istMinOfDay < shockCutoffMin)
 int istYmd          = f_ymdFromTs(time, IST_TZ)
 
 int rawNowYmd       = f_ymdFromTs(timenow, IST_TZ)
+int nowIstHour      = hour(timenow, IST_TZ)
+int nowIstMin       = minute(timenow, IST_TZ)
+int nowIstMinOfDay  = nowIstHour * 60 + nowIstMin
+int expCutoffMin    = expiryCutoffHr * 60 + expiryCutoffMin
+int curExpYmd       = f_expiryYmdFromCode(currentExpiry)
+bool isExpiredNow   = enableExpWarn and not na(curExpYmd) and ((rawNowYmd > curExpYmd) or (rawNowYmd == curExpYmd and nowIstMinOfDay >= expCutoffMin))
+
 int marketDayTs     = f_lastMarketDayTs(timenow, IST_TZ)
 int autoMarketYmd   = f_ymdFromTs(marketDayTs, IST_TZ)
 int customYmd       = f_ymdFromTs(targetDateInp, IST_TZ)
@@ -699,12 +731,12 @@ f_sendSupertrendWebhook(string tagId, string eventKey, int strike, string pairCo
          ',"is_valid":"yes"' +
          ',"meta":{"date":"' + dateOnly + '"' +
          ',"datetime_ist":"' + tsFull + '"' +
-         ',"expiry":"261222"' +
+         ',"expiry":"' + currentExpiry + '"' +
          ',"nifty_ltp":' + (na(spotLtp) ? "null" : str.tostring(spotLtp, format.mintick)) +
          ',"strike":' + str.tostring(strike) +
          ',"option_side":"' + sideStr + '"' +
-         ',"ce_symbol":"NSE:NIFTY261222C' + str.tostring(strike) + '"' +
-         ',"pe_symbol":"NSE:NIFTY261222P' + str.tostring(strike) + '"' +
+         ',"ce_symbol":"NSE:NIFTY' + currentExpiry + 'C' + str.tostring(strike) + '"' +
+         ',"pe_symbol":"NSE:NIFTY' + currentExpiry + 'P' + str.tostring(strike) + '"' +
          ',"ce_signal":"' + ceSigLabel + '"' +
          ',"pe_signal":"' + peSigLabel + '"' +
          ',"pair":"' + pairCode + '"' +
@@ -782,19 +814,19 @@ f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, bool tre
     bool   priorTrendTargetHit = f_hasPriorTrendTargetMet()
     bool   halfProfitNow       = halfProfitAfterTrendHit and priorTrendTargetHit
 
-    float  exitTgt    = f_calcExitTargetWithMode(entryPrc, halfProfitNow)
-    string initDet    = f_targetDetailStr(false, entryPrc, exitTgt, "")
-    string idxTrendS  = f_indexTrendLabel(spotLtp, spotOpen)
-
+    bool   xmMatchNow = not na(xmTs) and (xmTs >= time)
     float  effXmTp1   = halfProfitNow ? f_halfProfitLevel(xmEntry, xmTp1) : xmTp1
     float  effXmTp2   = halfProfitNow ? f_halfProfitLevel(xmEntry, xmTp2) : xmTp2
     float  effXmTp3   = halfProfitNow ? f_halfProfitLevel(xmEntry, xmTp3) : xmTp3
+
+    float  exitTgt    = f_calcExitTargetCapped(entryPrc, halfProfitNow, xmMatchNow ? effXmTp3 : na)
+    string initDet    = f_targetDetailStr(false, entryPrc, exitTgt, "")
+    string idxTrendS  = f_indexTrendLabel(spotLtp, spotOpen)
 
     string seqPad   = seqNum < 10 ? "0" + str.tostring(seqNum) : str.tostring(seqNum)
     string tagId    = ymdTag + "-" + hmsTag + "-" + str.tostring(strike) + sideStr + "-" + seqPad
     string eventKey = str.tostring(strike) + "_" + sideStr + "_" + f_intStr(confPrc) + "_" + f_intStr(entryPrc)
 
-    bool   xmMatchNow = not na(xmTs) and (xmTs >= time)
     bool   sentSt     = false
 
     array.push(sigBarTimes,     time)
@@ -889,6 +921,7 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
             bool xmSent    = array.get(sigXmSent, k)
             bool pendingWh = array.get(sigXmPendingWh, k)
             bool whAllowed = f_whAllowed(isShock, isLiveSession, trendOk, inRange)
+            float lockedXmTp3 = array.get(sigXmTp3, k)
 
             if sIdx >= 0 and time >= sigTs
                 int   xTs    = isCeBuy ? ceXmTsArr.get(sIdx)    : peXmTsArr.get(sIdx)
@@ -911,6 +944,7 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                     array.set(sigXmTp2,    k, effX2)
                     array.set(sigXmTp3,    k, effX3)
                     xmLocked := true
+                    lockedXmTp3 := effX3
                     f_logInfo("XM_LOCKED tag=" + tagId + " halfP=" + str.tostring(halfP) + " xmTs=" + str.tostring(xTs) + " sl=" + f_intStr(xSl) + " tp1=" + f_intStr(effX1))
 
                 if xmLocked and not xmSent and whAllowed
@@ -944,12 +978,11 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                 else if xmLocked and not xmSent and not whAllowed and time == sigTs
                     f_logWarn("WH_SKIPPED type=xm_levels tag=" + tagId + " reason=" + f_whSkipReason(isShock, isLiveSession, trendOk, inRange))
 
-            // Internal Exit Target Monitor (<=120: +40, >120 & <=200: +50, >200: +60; 50% profit if prior trend-filtered target met)
-            float calcExitTgt = f_calcExitTargetWithMode(entryP, halfP)
-            float activeTgt   = na(exitTgt) ? calcExitTgt : exitTgt
-            if na(exitTgt) and not na(calcExitTgt)
-                array.set(sigExitTarget, k, calcExitTgt)
-                activeTgt := calcExitTgt
+            // Internal Exit Target Monitor (tiered base/half capped at locked XM TP3 when lower)
+            float calcExitTgt = f_calcExitTargetCapped(entryP, halfP, lockedXmTp3)
+            float activeTgt   = na(exitTgt) ? calcExitTgt : (not na(calcExitTgt) and calcExitTgt < exitTgt ? calcExitTgt : exitTgt)
+            if not na(activeTgt) and (na(exitTgt) or activeTgt != exitTgt)
+                array.set(sigExitTarget, k, activeTgt)
 
             if not tgtLk
                 array.set(sigTargetDetail, k, f_targetDetailStr(false, entryP, activeTgt, ""))
@@ -1087,11 +1120,13 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
 //   tbl2 -> bottom_center
 //   tbl3 -> bottom_right  (primary slot; starts here when < 25 rows)
 //   tbl4 -> top_right     (overflow slot)
+// Expiry Warning Table -> top_center (shown ONLY when expired after cutoff)
 // ─────────────────────────────────────────────────────────────
 var table tbl1 = table.new(position.bottom_left,   14, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl2 = table.new(position.bottom_center, 14, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl3 = table.new(position.bottom_right,  14, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl4 = table.new(position.top_right,     14, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tblWarn = table.new(position.top_center,  1,  2, bgcolor=color.black, frame_width=2, frame_color=color.red,  border_width=1, border_color=color.red)
 
 f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, string tSize, string hdrMeta, bool forceEmpty) =>
     table.clear(tbl, 0, 0, 13, 25)
@@ -1155,7 +1190,7 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
                 string tIst      = array.get(sigTimesIst, idx)
                 string hitIst    = array.get(sigEntryHitIst, idx)
                 float  exitVal   = array.get(sigExitTarget, idx)
-                float  calcExit  = na(exitVal) ? f_calcExitTargetWithMode(entrVal, halfP) : exitVal
+                float  calcExit  = na(exitVal) ? f_calcExitTargetCapped(entrVal, halfP, xT3Val) : exitVal
                 string tgtDetRaw = array.get(sigTargetDetail, idx)
                 bool   isTgtMet  = array.get(sigTargetMetLk, idx) or str.startswith(tgtDetRaw, "yes/")
                 string tgtDet    = str.length(tgtDetRaw) > 0 ? tgtDetRaw : f_targetDetailStr(isTgtMet, entrVal, calcExit, "")
@@ -1177,6 +1212,14 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
                 table.cell(tbl, 13, rowNum, tgtDet,                  text_color=isTgtMet ? color.lime : color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
 
 if barstate.islast
+    table.clear(tblWarn, 0, 0, 0, 1)
+    if isExpiredNow
+        string warnTitle = "⚠ INSTRUMENTS EXPIRED (" + currentExpiry + ")"
+        string warnBody  = "Current instruments expired after 16:00 IST. Update Pine Script symbols to: NIFTY" + nextExpiry + "{strike} (remember to update every week)."
+        table.cell(tblWarn, 0, 0, warnTitle, text_color=color.white, bgcolor=color.red, text_size=size.normal, text_halign=text.align_center)
+        table.cell(tblWarn, 0, 1, warnBody,  text_color=color.yellow, bgcolor=color.black, text_size=size.small, text_halign=text.align_center)
+        f_logWarn("EXPIRY_WARNING active=" + currentExpiry + " next=NIFTY" + nextExpiry + "{strike}")
+
     string tSize       = f_txtSize(tblSizeOpt)
     string modeTag     = useCustomDate ? " [ADV]" : (isWeekendAuto ? " [LAST MKT]" : " [TODAY]")
     string hdrDate     = na(curSessionYmd) ? "" : " " + str.tostring(curSessionYmd) + modeTag
