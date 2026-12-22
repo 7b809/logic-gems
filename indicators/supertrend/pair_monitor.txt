@@ -1,5 +1,5 @@
 //@version=5
-indicator("Adv Supertrend Pair Monitor — XM-TradeEdgePro Exact", overlay=true, max_bars_back=2000)
+indicator("1) Adv Supertrend Pair Monitor — XM-TradeEdgePro Exact", overlay=true, max_bars_back=2000)
 
 // ─────────────────────────────────────────────────────────────
 // ⚠️ WEEKLY EXPIRY UPDATE REMINDER:
