@@ -1,0 +1,1236 @@
+//@version=5
+indicator("2) Adv Supertrend Pair Monitor — XM-TradeEdgePro Exact (Next Expiry)", overlay=true, max_bars_back=2000)
+
+// ─────────────────────────────────────────────────────────────
+// ⚠️ WEEKLY EXPIRY UPDATE REMINDER:
+// This is the #2 (next-expiry) monitor, hidden until #1 (prevExpiry)
+// passes its expiry cutoff. Currently set to 261229 across strikes
+// 24800 to 26300 (16 CE + 16 PE).
+// Update 261229 -> next weekly expiry (YYMMDD) every week across:
+//   - grpExpiry inputs (prevExpiry / currentExpiry)
+//   - all 32 request.security() calls below
+// ─────────────────────────────────────────────────────────────
+
+grpSt      = "Supertrend (Reference Signal Logic)"
+Periods    = input.int(10, "ATR Period", minval=1, group=grpSt)
+srcStr     = input.string("hl2", "Source", options=["hl2", "close", "hlc3", "ohlc4"], group=grpSt)
+Multiplier = input.float(3.0, "ATR Multiplier", step=0.1, minval=0.1, group=grpSt)
+changeATR  = input.bool(true, "Change ATR Calculation Method?", group=grpSt)
+
+grpSl     = "Stop-Loss (Supertrend Ref)"
+slMode    = input.string("ATR", "SL Mode", options=["ATR", "Percent", "Fixed Ticks", "Supertrend Line"], group=grpSl)
+slAtrMult = input.float(1.5, "SL ATR Multiplier", minval=0.1, step=0.1, group=grpSl)
+slPct     = input.float(1.0, "SL Percent (%)", minval=0.01, step=0.1, group=grpSl)
+slTicks   = input.int(50, "SL Fixed Ticks", minval=1, group=grpSl)
+
+grpEntry           = "Entry Model (Recommended)"
+entryModel         = input.string("Risk-Budgeted Blend", "Entry Formula", options=["Risk-Budgeted Blend", "ATR Pullback", "Confirm-Only"], group=grpEntry)
+entryWeight        = input.float(0.1442, "Blend Weight (0=Conf, 1=SL)", minval=0.0, maxval=1.0, step=0.05, group=grpEntry)
+entryAtrMult       = input.float(0.35, "ATR Pullback Mult", minval=0.0, maxval=3.0, step=0.05, group=grpEntry)
+capEntryToConf     = input.bool(true, "Cap Entry <= Confirmed Price", group=grpEntry)
+roundUpEntryThresh = input.float(30.0, "Round Up Entry to Integer Below (0 = Off)", minval=0.0, step=5.0, group=grpEntry)
+
+grpExpiry        = "Expiry Gate & Rollover (Update Weekly)"
+hideUntilPrevExp = input.bool(true, "Hide Until #1 Expiry Passes Cutoff", group=grpExpiry)
+forceShowNow     = input.bool(false, "Force Show #2 Now (Manual Override)", group=grpExpiry)
+prevExpiry       = input.string("261222", "#1 Expiry (YYMMDD) — update weekly", group=grpExpiry)
+currentExpiry    = input.string("261229", "#2 Active Expiry (YYMMDD) — update weekly", group=grpExpiry)
+expiryCutoffHr   = input.int(16, "Cutoff Hour IST (16 = 4:00 PM)", minval=0, maxval=23, group=grpExpiry)
+expiryCutoffMin  = input.int(0, "Cutoff Minute IST", minval=0, maxval=59, group=grpExpiry)
+
+grpXm = "XM-TradeEdgePro Original Signal + SL/TP Settings"
+xmSens              = input.float(5.0, "Sensitivity", minval=0.1, step=0.1, group=grpXm)
+xmStrongOnly        = input.bool(false, "Strong signals only", group=grpXm)
+xmConsFilter        = input.bool(false, "Consolidation signals filter", group=grpXm)
+xmHighVolOnly       = input.bool(false, "High volume signals only", group=grpXm)
+xmShowEMA           = input.bool(true, "Show EMA Trend (classification)", group=grpXm)
+xmEmaLen            = input.int(200, "EMA Length", minval=1, group=grpXm)
+xmAtrLen            = input.int(200, "EMA Trend ATR Length", minval=1, group=grpXm)
+xmAtrBandMult       = input.float(2.0, "EMA Trend ATR Multiplier", minval=0.1, step=0.1, group=grpXm)
+xmTrendCloudPeriod  = input.string("New", "Trend Cloud Period", options=["Short term", "Long term", "New"], group=grpXm)
+xmSignalsTrendCloud = input.bool(false, "Trend only signals", group=grpXm)
+
+xmSlMode       = input.string("ATR + Swing Buffer", "Stop-Loss Mode", options=["ATR + Swing Buffer", "ATR Band Only", "SuperTrend Anchored"], group=grpXm)
+xmSlAtrLen     = input.int(14, "SL ATR Length", minval=1, group=grpXm)
+xmSlAtrMult    = input.float(2.8, "SL ATR Multiplier", minval=0.1, step=0.1, group=grpXm)
+xmSwingLb      = input.int(8, "Swing Lookback Bars (for SL)", minval=1, group=grpXm)
+xmSwingPad     = input.float(0.5, "Swing Extra ATR Pad", minval=0.0, step=0.1, group=grpXm)
+xmStPad        = input.float(0.5, "SuperTrend Extra ATR Pad", minval=0.0, step=0.1, group=grpXm)
+xmTpFixedRisk  = input.bool(false, "Keep TP Targets on Base ATR Risk", group=grpXm)
+xmTpBaseMult   = input.float(2.2, "Base Risk ATR Mult", minval=0.1, step=0.1, group=grpXm)
+xmShiftBuy     = input.bool(true, "Move Buy Entry to Initial SL & Recalc", group=grpXm)
+xmRecalcMult   = input.float(1.5, "Recalculated SL ATR Mult", minval=0.1, step=0.1, group=grpXm)
+xmRecalcBase   = input.bool(true, "Use Base Risk Unit for Recalculated Targets", group=grpXm)
+xmMultTp1      = input.float(1.0, "TP1 Multiplier", minval=0.0, step=0.1, group=grpXm)
+xmMultTp2      = input.float(2.0, "TP2 Multiplier", minval=0.0, step=0.1, group=grpXm)
+xmMultTp3      = input.float(3.0, "TP3 Multiplier", minval=0.0, step=0.1, group=grpXm)
+
+xmEnableVpRange = input.bool(true, "Enable Original VP Range Entry/SL Routing", group=grpXm)
+xmVpSlBuffer    = input.float(0.25, "VP SL Buffer Beyond VA Edge (ATR Mult)", minval=0.0, step=0.05, group=grpXm)
+xmVpLookback    = input.int(100, "VP Lookback Bars", minval=20, maxval=500, group=grpXm)
+xmVpRows        = input.int(24, "VP Rows", minval=10, maxval=100, group=grpXm)
+xmVpVaPct       = input.float(70.0, "VP Value Area %", minval=50, maxval=95, step=5, group=grpXm)
+xmVpAccurate    = input.bool(true, "VP Accurate Volume Distribution", group=grpXm)
+
+grpMatch              = "Daily 09:00-15:45 IST Same-Time Pair Logic"
+niftySym              = input.string("NSE:NIFTY", "NIFTY Index Symbol (for Nearest Strike)", group=grpMatch)
+maxStrikeDist         = input.float(300.0, "Max Strike Distance For Webhook (0 = Off)", minval=0.0, step=50.0, group=grpMatch)
+useCustomDate         = input.bool(false, "Advanced: Inspect Selected Date (OFF = Auto Market Day)", group=grpMatch)
+targetDateInp         = input.time(timestamp("2026-12-18 00:00 +0530"), "Selected IST Date (when Advanced ON)", group=grpMatch)
+enableMatch           = input.bool(true, "Enable Same-Time CE/PE Signal Check", group=grpMatch)
+markOpeningShock      = input.bool(true, "Flag Shock-Proof Signals (09:15-09:16)", group=grpMatch)
+shockCutoffHour       = input.int(9, "Shock Cutoff Hour (IST)", minval=9, maxval=15, group=grpMatch)
+shockCutoffMinIn      = input.int(17, "Shock Cutoff Minute (IST)", minval=0, maxval=59, group=grpMatch)
+shockHoldBars         = input.int(0, "Shock-Proof Hold Bars (0 = Off)", minval=0, maxval=5, group=grpMatch)
+sendShockWh           = input.bool(false, "Send Webhook for Shock-Proof Rows (Default OFF)", group=grpMatch)
+filterWhByTrend       = input.bool(true, "Filter Webhooks by Main Index Trend (BULL->CE, BEAR->PE)", group=grpMatch)
+halfProfitAfterTrendHit = input.bool(true, "Halve Profit Targets After Prior Trend-Filtered Target Hit", group=grpMatch)
+uniqueTsOnly          = input.bool(true, "Show Unique Timestamps Only (Nearest Strike)", group=grpMatch)
+requireConf           = input.bool(true, "Require Confirmed Bar", group=grpMatch)
+maxSignals            = input.int(50, "Max Signals Across 4 Tables", minval=1, maxval=50, group=grpMatch)
+rowsPerTable          = input.int(25, "Rows Per Table (Max 25)", minval=1, maxval=25, group=grpMatch)
+sendWebhook           = input.bool(true, "Send Supertrend, XM Levels & Exit Webhooks (Live Session Only)", group=grpMatch)
+enablePineLogs        = input.bool(true, "Enable Pine Logs (Runtime Diagnostics)", group=grpMatch)
+
+grpTbl      = "Table Display"
+showSecTime = input.bool(true, "Include Seconds in Timestamp", group=grpTbl)
+tblSizeOpt  = input.string("small", "Table Text Size", options=["tiny", "small", "normal"], group=grpTbl)
+showEmptyT  = input.bool(false, "Show Empty Slot Tables", group=grpTbl)
+
+string IST_TZ     = "Asia/Kolkata"
+int    MS_PER_DAY = 86400000
+int    BASE_STRIKE = 24800
+
+// ─────────────────────────────────────────────────────────────
+// Runtime Logging Helpers (Pine Logs)
+// ─────────────────────────────────────────────────────────────
+f_logInfo(string msg) =>
+    if enablePineLogs
+        log.info("[PAIR_MON_2] " + msg)
+
+f_logWarn(string msg) =>
+    if enablePineLogs
+        log.warning("[PAIR_MON_2] " + msg)
+
+f_logError(string msg) =>
+    if enablePineLogs
+        log.error("[PAIR_MON_2] " + msg)
+
+f_indexTrendDir(float spotVal, float dayOpenVal) =>
+    if na(spotVal) or na(dayOpenVal)
+        0
+    else
+        float diff = spotVal - dayOpenVal
+        diff > 0.0 ? 1 : diff < 0.0 ? -1 : 0
+
+f_whTrendAllowed(string pairCode, float spotVal, float dayOpenVal) =>
+    if not filterWhByTrend
+        true
+    else
+        int trDir = f_indexTrendDir(spotVal, dayOpenVal)
+        trDir == 1 ? (pairCode == "CE_BUY+PE_SELL") :
+         trDir == -1 ? (pairCode == "PE_BUY+CE_SELL") :
+         false
+
+f_strikeWithinDist(int strike, float spotVal, float maxDist) =>
+    maxDist <= 0.0 or na(spotVal) ? true : math.abs(float(strike) - spotVal) <= maxDist
+
+// Parse YYMMDD expiry string into YYYYMMDD integer for IST date comparison
+f_expiryYmdFromCode(string code) =>
+    str.length(code) == 6 ? (20000000 + int(nz(str.tonumber(code), 0))) : na
+
+// ─────────────────────────────────────────────────────────────
+// Reference Supertrend + XM-TradeEdgePro BUY SL/TP Helpers
+// ─────────────────────────────────────────────────────────────
+f_srcVal(string s) =>
+    s == "close" ? close : s == "hlc3" ? hlc3 : s == "ohlc4" ? ohlc4 : hl2
+
+f_calcRefStopLoss(int trend, float sigPrice, float atrVal, float stLineVal, string mode, float atrM, float pct, int ticks) =>
+    float sl = na
+    if not na(sigPrice) and (trend == 1 or trend == -1)
+        if trend == 1
+            sl :=
+                 mode == "ATR"             ? sigPrice - atrM * nz(atrVal, 0.0) :
+                 mode == "Percent"         ? sigPrice * (1.0 - pct / 100.0) :
+                 mode == "Fixed Ticks"     ? sigPrice - syminfo.mintick * ticks :
+                 mode == "Supertrend Line" ? nz(stLineVal, sigPrice - atrM * nz(atrVal, 0.0)) :
+                 sigPrice - atrM * nz(atrVal, 0.0)
+        else
+            sl :=
+                 mode == "ATR"             ? sigPrice + atrM * nz(atrVal, 0.0) :
+                 mode == "Percent"         ? sigPrice * (1.0 + pct / 100.0) :
+                 mode == "Fixed Ticks"     ? sigPrice + syminfo.mintick * ticks :
+                 mode == "Supertrend Line" ? nz(stLineVal, sigPrice + atrM * nz(atrVal, 0.0)) :
+                 sigPrice + atrM * nz(atrVal, 0.0)
+    sl
+
+f_calcEntryPrice(float confPrice, float slPrice, float atrVal) =>
+    float entry = na
+    if not na(confPrice)
+        if entryModel == "Confirm-Only"
+            entry := confPrice
+        else if entryModel == "ATR Pullback"
+            entry := na(atrVal) ? confPrice : confPrice - entryAtrMult * atrVal
+        else
+            entry := na(slPrice) ? confPrice : (1.0 - entryWeight) * confPrice + entryWeight * slPrice
+        if capEntryToConf and not na(entry)
+            entry := math.min(entry, confPrice)
+        if roundUpEntryThresh > 0.0 and not na(entry) and entry < roundUpEntryThresh
+            entry := math.ceil(entry)
+    entry
+
+f_calcExitTargetBase(float entryPrc) =>
+    na(entryPrc) ? na :
+         entryPrc <= 120.0 ? entryPrc + 40.0 :
+         entryPrc <= 200.0 ? entryPrc + 50.0 :
+         entryPrc + 60.0
+
+f_calcExitTargetWithMode(float entryPrc, bool halfProfit) =>
+    float baseTgt = f_calcExitTargetBase(entryPrc)
+    if na(entryPrc) or na(baseTgt)
+        na
+    else
+        float profit = baseTgt - entryPrc
+        float adjProfit = halfProfit ? (profit * 0.5) : profit
+        entryPrc + adjProfit
+
+f_calcExitTargetCapped(float entryPrc, bool halfProfit, float xmTp3Val) =>
+    float modeTgt = f_calcExitTargetWithMode(entryPrc, halfProfit)
+    if na(modeTgt)
+        na
+    else if not na(xmTp3Val) and modeTgt > xmTp3Val
+        xmTp3Val
+    else
+        modeTgt
+
+f_halfProfitLevel(float entryPrc, float tpVal) =>
+    if na(entryPrc) or na(tpVal)
+        tpVal
+    else
+        float delta = tpVal - entryPrc
+        delta > 0.0 ? (entryPrc + delta * 0.5) : tpVal
+
+f_intStr(float v) =>
+    na(v) ? "0" : str.tostring(int(math.round(v)))
+
+f_targetDetailStr(bool hit, float entryPrc, float exitTgt, string hitTime) =>
+    string eStr = na(entryPrc) ? "--" : f_intStr(entryPrc)
+    string tStr = na(exitTgt)  ? "--" : f_intStr(exitTgt)
+    (hit ? "yes/" : "no/") + eStr + "-" + tStr + "/" + (hit and str.length(hitTime) > 0 ? hitTime : "--")
+
+f_indexTrendLabel(float spotVal, float dayOpenVal) =>
+    if na(spotVal) or na(dayOpenVal)
+        "—"
+    else
+        float diff = spotVal - dayOpenVal
+        string dir = diff > 0.0 ? "BULL" : diff < 0.0 ? "BEAR" : "FLAT"
+        string sgn = diff > 0.0 ? "+" : ""
+        dir + " (" + sgn + f_intStr(diff) + ")"
+
+f_xmSupertrend(float src, float factor, int len) =>
+    float atrVal = ta.atr(len)
+    float ub = src + factor * atrVal
+    float lb = src - factor * atrVal
+    float prevLb = nz(lb[1])
+    float prevUb = nz(ub[1])
+    lb := lb > prevLb or close[1] < prevLb ? lb : prevLb
+    ub := ub < prevUb or close[1] > prevUb ? ub : prevUb
+    int d = na
+    float st = na
+    float prevSt = st[1]
+    if prevSt == prevUb
+        d := close > ub ? 1 : -1
+    else
+        d := close < lb ? -1 : 1
+    st := d == 1 ? lb : d == -1 ? ub : na
+
+f_xmDchannel(int len) =>
+    float hh = ta.highest(len)
+    float ll = ta.lowest(len)
+    int t = 0
+    t := close > hh[1] ? 1 : close < ll[1] ? -1 : nz(t[1])
+
+f_xmCalcVpProfile(int lookback, int rows, float vaPct, bool accurate) =>
+    int lb = math.min(lookback, bar_index + 1)
+    float rhi = high
+    float rlo = low
+    for i = 1 to lb - 1
+        rhi := math.max(rhi, nz(high[i], rhi))
+        rlo := math.min(rlo, nz(low[i], rlo))
+    float bsz = math.max((rhi - rlo) / rows, syminfo.mintick)
+    float[] vb = array.new_float(rows, 0.0)
+    float total_vol = 0.0
+    float raw_vol_sum = 0.0
+    for i = 0 to lb - 1
+        raw_vol_sum += nz(volume[i])
+    for i = 0 to lb - 1
+        float bh = nz(high[i], close)
+        float bl = nz(low[i], close)
+        float rng = bh - bl
+        float v = raw_vol_sum > 0 ? nz(volume[i]) : math.max(rng, syminfo.mintick)
+        total_vol += v
+        if v > 0
+            if accurate and rng > 0
+                for r = 0 to rows - 1
+                    float row_lo = rlo + r * bsz
+                    float row_hi = row_lo + bsz
+                    float ov = math.min(bh, row_hi) - math.max(bl, row_lo)
+                    if ov > 0
+                        array.set(vb, r, array.get(vb, r) + v * (ov / rng))
+            else
+                float tp = (bh + bl + nz(close[i])) / 3.0
+                int idx = math.max(0, math.min(rows - 1, int(math.floor((tp - rlo) / bsz))))
+                array.set(vb, idx, array.get(vb, idx) + v)
+    float mvol = array.max(vb)
+    int poc_i = array.indexof(vb, mvol)
+    float poc_p = rlo + (poc_i + 0.5) * bsz
+    float tgt = array.sum(vb) * (vaPct / 100.0)
+    float acc = mvol
+    int ui = poc_i
+    int di = poc_i
+    while acc < tgt
+        float uv = ui < rows - 1 ? array.get(vb, ui + 1) : 0.0
+        float dv = di > 0 ? array.get(vb, di - 1) : 0.0
+        if uv + dv == 0.0
+            break
+        if uv >= dv
+            ui += 1
+            acc += uv
+        else
+            di -= 1
+            acc += dv
+    float vah_p = rlo + (ui + 1) * bsz
+    float val_p = rlo + di * bsz
+    [poc_p, vah_p, val_p, rhi, rlo, bsz, total_vol, poc_i, ui, di, lb]
+
+f_calcStrikeBundle(int per, string sOpt, float mult, bool chgAtr, string mode, float atrM, float pct, int ticks, int holdBars) =>
+    // 1) Reference Supertrend
+    float sNow  = f_srcVal(sOpt)
+    float trNow = na(close[1]) ? (high - low) : math.max(high - low, math.max(math.abs(high - close[1]), math.abs(low - close[1])))
+    float aNow  = chgAtr ? ta.atr(per) : ta.sma(trNow, per)
+
+    var float upBand       = na
+    var float dnBand       = na
+    var int   trDir        = 0
+    var float prevC        = na
+    var int   lastSigTime  = na
+    var float lastBuyPrice = na
+    var float lastBuySl    = na
+    var float lastBuyAtr   = na
+    var int   barsSinceBuy = 9999
+    var int   barsSinceSel = 9999
+
+    float upRaw  = sNow - (mult * aNow)
+    float dnRaw  = sNow + (mult * aNow)
+    float upPrev = nz(upBand, upRaw)
+    float dnPrev = nz(dnBand, dnRaw)
+    float upNow  = na(prevC) ? upRaw : (prevC > upPrev ? math.max(upRaw, upPrev) : upRaw)
+    float dnNow  = na(prevC) ? dnRaw : (prevC < dnPrev ? math.min(dnRaw, dnPrev) : dnRaw)
+
+    int prevTrend = trDir == 0 ? 1 : trDir
+    int newTrend  = prevTrend == -1 and sNow > dnPrev ? 1 : prevTrend == 1 and sNow < upPrev ? -1 : prevTrend
+    bool flipBuy  = prevTrend == -1 and newTrend == 1
+    bool flipSell = prevTrend == 1  and newTrend == -1
+
+    if barstate.isconfirmed
+        barsSinceBuy := flipBuy  ? 0 : barsSinceBuy + 1
+        barsSinceSel := flipSell ? 0 : barsSinceSel + 1
+
+    bool holdBuyOk  = holdBars <= 0 ? true : (newTrend == 1  and barsSinceBuy >= holdBars and barsSinceBuy <= holdBars + 1)
+    bool holdSellOk = holdBars <= 0 ? true : (newTrend == -1 and barsSinceSel >= holdBars and barsSinceSel <= holdBars + 1)
+
+    int fbFlag = flipBuy  ? (holdBuyOk  ? 1 : 2) : 0
+    int fsFlag = flipSell ? (holdSellOk ? 1 : 2) : 0
+
+    if flipBuy or flipSell
+        lastSigTime := time
+
+    upBand := upNow
+    dnBand := dnNow
+    trDir  := newTrend
+    prevC  := close
+
+    bool isLiveBar = (time == timenow) or barstate.isrealtime
+    bool isConf    = barstate.isconfirmed
+    bool buyNow    = flipBuy and isLiveBar and isConf
+    bool sellNow   = flipSell and isLiveBar and isConf
+
+    float stLineVal = newTrend == 1 ? upNow : dnNow
+    float stopLoss  = f_calcRefStopLoss(newTrend, close, aNow, stLineVal, mode, atrM, pct, ticks)
+
+    if flipBuy and isConf
+        lastBuyPrice := close
+        lastBuySl    := f_calcRefStopLoss(1, close, aNow, upNow, mode, atrM, pct, ticks)
+        lastBuyAtr   := aNow
+
+    // 2) Exact XM-TradeEdgePro signal, classification, VP routing and BUY SL/TP.
+    float xmStVal = f_xmSupertrend(ohlc4, xmSens, 10)
+    float xmEma150 = ta.ema(close, 150)
+    float xmEma250 = ta.ema(close, 250)
+    float xmHma55 = ta.hma(close, 55)
+    [_, _, xmMacd] = ta.macd(close, 12, 26, 9)
+    int xmMainTrend = f_xmDchannel(30)
+
+    float xmTrendCloud = f_xmSupertrend(ohlc4, xmTrendCloudPeriod == "Long term" ? 7 : 4, 10)
+    [_, _, xmAdx] = ta.dmi(14, 14)
+    bool xmConsOk = xmAdx > 20
+    float xmStrongFilter = ta.ema(close, 200)
+    float xmVolEma25 = ta.ema(volume, 25)
+    float xmVolEma26 = ta.ema(volume, 26)
+    bool xmVolOk = not na(xmVolEma26) and xmVolEma26 != 0 and (xmVolEma25 - xmVolEma26) / xmVolEma26 > 0
+
+    bool xmBull = ta.crossover(close, xmStVal) and
+         (xmStrongOnly ? close > xmStrongFilter : close > 0) and
+         (xmConsFilter ? xmConsOk : close > 0) and
+         (xmHighVolOnly ? xmVolOk : close > 0) and
+         (xmSignalsTrendCloud ? (xmTrendCloudPeriod == "New" ? xmEma150 > xmEma250 : close > xmTrendCloud) : close > 0)
+
+    float xmEmaTrend = xmShowEMA ? ta.ema(close, xmEmaLen) : na
+    float xmAtrTrend = xmShowEMA ? ta.atr(xmAtrLen) * xmAtrBandMult : na
+    var float xmAtrBandTrend = na
+    var int xmTrendState = 0
+    if xmShowEMA
+        if na(xmAtrBandTrend)
+            xmAtrBandTrend := close > xmEmaTrend ? xmEmaTrend - xmAtrTrend : xmEmaTrend + xmAtrTrend
+            xmTrendState := close > xmEmaTrend ? 1 : -1
+        if xmTrendState == 1
+            xmAtrBandTrend := xmEmaTrend - xmAtrTrend
+            if close < xmAtrBandTrend
+                xmTrendState := -1
+        else
+            xmAtrBandTrend := xmEmaTrend + xmAtrTrend
+            if close > xmAtrBandTrend
+                xmTrendState := 1
+
+    bool xmBullTrend = xmTrendState == 1
+    bool xmStandardBuy = xmBull and not xmBullTrend
+
+    float xmVpPoc = na
+    float xmVpVal = na
+    float xmVpRhi = na
+    float xmVpRlo = na
+    if xmEnableVpRange and xmBull
+        [xmPocCalc, xmVahCalc, xmValCalc, xmRhiCalc, xmRloCalc, xmBszCalc, xmTotalVolCalc, xmPocIdxCalc, xmUiCalc, xmDiCalc, xmLbCalc] =
+             f_xmCalcVpProfile(xmVpLookback, xmVpRows, xmVpVaPct, xmVpAccurate)
+        xmVpPoc := xmPocCalc
+        xmVpVal := xmValCalc
+        xmVpRhi := xmRhiCalc
+        xmVpRlo := xmRloCalc
+    bool xmInVpRange = not na(xmVpRlo) and not na(xmVpRhi) and close >= xmVpRlo and close <= xmVpRhi
+    bool xmApplyVpBull = xmEnableVpRange and xmBull and xmInVpRange and not na(xmVpPoc) and not na(xmVpVal)
+
+    float xmAtrSl = ta.atr(xmSlAtrLen)
+    float xmSwingLow = ta.lowest(low, xmSwingLb)
+    float xmRawStop = switch xmSlMode
+        "ATR Band Only" => low - xmSlAtrMult * xmAtrSl
+        "SuperTrend Anchored" => math.min(low - xmSlAtrMult * xmAtrSl, nz(xmStVal, low - xmSlAtrMult * xmAtrSl) - xmStPad * xmAtrSl)
+        => math.min(low - xmSlAtrMult * xmAtrSl, xmSwingLow - xmSwingPad * xmAtrSl)
+
+    bool xmApplyShift = not xmApplyVpBull and xmShiftBuy and xmStandardBuy
+    float xmShiftEntry = xmApplyShift ? xmRawStop : close
+    float xmRecalcSl = xmShiftEntry - xmRecalcMult * xmAtrSl
+    float xmBaseRisk = xmTpFixedRisk ? xmTpBaseMult * xmAtrSl : math.max(math.abs(close - xmRawStop), syminfo.mintick)
+    float xmRecalcRisk = xmRecalcBase ? xmBaseRisk : math.max(math.abs(xmShiftEntry - xmRecalcSl), syminfo.mintick)
+    float xmVpEntry = xmVpPoc
+    float xmVpStop = xmVpVal - xmVpSlBuffer * xmAtrSl
+    float xmVpRisk = xmRecalcBase ? xmBaseRisk : math.max(math.abs(xmVpEntry - xmVpStop), syminfo.mintick)
+
+    float xmEffectiveEntry = xmApplyVpBull ? xmVpEntry : (xmApplyShift ? xmShiftEntry : close)
+    float xmEffectiveStop = xmApplyVpBull ? xmVpStop : (xmApplyShift ? xmRecalcSl : xmRawStop)
+    float xmEffectiveRisk = xmApplyVpBull ? xmVpRisk : (xmApplyShift ? xmRecalcRisk : xmBaseRisk)
+    float xmTp1Out = xmEffectiveEntry + xmEffectiveRisk * xmMultTp1
+    float xmTp2Out = xmEffectiveEntry + xmEffectiveRisk * xmMultTp2
+    float xmTp3Out = xmEffectiveEntry + xmEffectiveRisk * xmMultTp3
+
+    var int xmBuyTs = na
+    var float xmBuyEntry = na
+    var float xmBuySl = na
+    var float xmBuyTp1 = na
+    var float xmBuyTp2 = na
+    var float xmBuyTp3 = na
+
+    if xmBull and barstate.isconfirmed
+        xmBuyTs := time
+        xmBuyEntry := xmEffectiveEntry
+        xmBuySl := xmEffectiveStop
+        xmBuyTp1 := xmTp1Out
+        xmBuyTp2 := xmTp2Out
+        xmBuyTp3 := xmTp3Out
+
+    [close, newTrend, fbFlag, fsFlag, buyNow ? 1 : 0, sellNow ? 1 : 0, stopLoss, lastSigTime, lastBuyPrice, lastBuySl, lastBuyAtr, xmBuyTs, xmBuyEntry, xmBuySl, xmBuyTp1, xmBuyTp2, xmBuyTp3]
+
+getStrikeData(simple string sym) =>
+    request.security(
+         sym,
+         timeframe.period,
+         f_calcStrikeBundle(Periods, srcStr, Multiplier, changeATR, slMode, slAtrMult, slPct, slTicks, shockHoldBars),
+         gaps = barmerge.gaps_off,
+         lookahead = barmerge.lookahead_off,
+         ignore_invalid_symbol = true
+     )
+
+f_lastMarketDayTs(int refTs, string tz) =>
+    int dow = dayofweek(refTs, tz)
+    int shiftDays = dow == dayofweek.sunday ? 2 : dow == dayofweek.saturday ? 1 : 0
+    refTs - shiftDays * MS_PER_DAY
+
+f_ymdFromTs(int ts, string tz) =>
+    year(ts, tz) * 10000 + month(ts, tz) * 100 + dayofmonth(ts, tz)
+
+// ─────────────────────────────────────────────────────────────
+// Fetch main NIFTY index LTP for nearest-strike selection
+// ─────────────────────────────────────────────────────────────
+float niftyLtp = request.security(
+     niftySym,
+     timeframe.period,
+     close,
+     gaps = barmerge.gaps_off,
+     lookahead = barmerge.lookahead_off,
+     ignore_invalid_symbol = true
+ )
+
+// ─────────────────────────────────────────────────────────────
+// Fetch 16 CE strikes and 16 PE strikes (24800 to 26300)
+// ⚠️ UPDATE 261229 -> next weekly expiry (YYMMDD) EVERY WEEK
+// ─────────────────────────────────────────────────────────────
+[ce00_ltp, ce00_tr, ce00_fb, ce00_fs, ce00_bn, ce00_sn, ce00_sl, ce00_ts, ce00_bp, ce00_bsl, ce00_batr, ce00_xts, ce00_xtse, ce00_xsl, ce00_xt1, ce00_xt2, ce00_xt3] = getStrikeData("NSE:NIFTY261229C24800")
+[ce01_ltp, ce01_tr, ce01_fb, ce01_fs, ce01_bn, ce01_sn, ce01_sl, ce01_ts, ce01_bp, ce01_bsl, ce01_batr, ce01_xts, ce01_xtse, ce01_xsl, ce01_xt1, ce01_xt2, ce01_xt3] = getStrikeData("NSE:NIFTY261229C24900")
+[ce02_ltp, ce02_tr, ce02_fb, ce02_fs, ce02_bn, ce02_sn, ce02_sl, ce02_ts, ce02_bp, ce02_bsl, ce02_batr, ce02_xts, ce02_xtse, ce02_xsl, ce02_xt1, ce02_xt2, ce02_xt3] = getStrikeData("NSE:NIFTY261229C25000")
+[ce03_ltp, ce03_tr, ce03_fb, ce03_fs, ce03_bn, ce03_sn, ce03_sl, ce03_ts, ce03_bp, ce03_bsl, ce03_batr, ce03_xts, ce03_xtse, ce03_xsl, ce03_xt1, ce03_xt2, ce03_xt3] = getStrikeData("NSE:NIFTY261229C25100")
+[ce04_ltp, ce04_tr, ce04_fb, ce04_fs, ce04_bn, ce04_sn, ce04_sl, ce04_ts, ce04_bp, ce04_bsl, ce04_batr, ce04_xts, ce04_xtse, ce04_xsl, ce04_xt1, ce04_xt2, ce04_xt3] = getStrikeData("NSE:NIFTY261229C25200")
+[ce05_ltp, ce05_tr, ce05_fb, ce05_fs, ce05_bn, ce05_sn, ce05_sl, ce05_ts, ce05_bp, ce05_bsl, ce05_batr, ce05_xts, ce05_xtse, ce05_xsl, ce05_xt1, ce05_xt2, ce05_xt3] = getStrikeData("NSE:NIFTY261229C25300")
+[ce06_ltp, ce06_tr, ce06_fb, ce06_fs, ce06_bn, ce06_sn, ce06_sl, ce06_ts, ce06_bp, ce06_bsl, ce06_batr, ce06_xts, ce06_xtse, ce06_xsl, ce06_xt1, ce06_xt2, ce06_xt3] = getStrikeData("NSE:NIFTY261229C25400")
+[ce07_ltp, ce07_tr, ce07_fb, ce07_fs, ce07_bn, ce07_sn, ce07_sl, ce07_ts, ce07_bp, ce07_bsl, ce07_batr, ce07_xts, ce07_xtse, ce07_xsl, ce07_xt1, ce07_xt2, ce07_xt3] = getStrikeData("NSE:NIFTY261229C25500")
+[ce08_ltp, ce08_tr, ce08_fb, ce08_fs, ce08_bn, ce08_sn, ce08_sl, ce08_ts, ce08_bp, ce08_bsl, ce08_batr, ce08_xts, ce08_xtse, ce08_xsl, ce08_xt1, ce08_xt2, ce08_xt3] = getStrikeData("NSE:NIFTY261229C25600")
+[ce09_ltp, ce09_tr, ce09_fb, ce09_fs, ce09_bn, ce09_sn, ce09_sl, ce09_ts, ce09_bp, ce09_bsl, ce09_batr, ce09_xts, ce09_xtse, ce09_xsl, ce09_xt1, ce09_xt2, ce09_xt3] = getStrikeData("NSE:NIFTY261229C25700")
+[ce10_ltp, ce10_tr, ce10_fb, ce10_fs, ce10_bn, ce10_sn, ce10_sl, ce10_ts, ce10_bp, ce10_bsl, ce10_batr, ce10_xts, ce10_xtse, ce10_xsl, ce10_xt1, ce10_xt2, ce10_xt3] = getStrikeData("NSE:NIFTY261229C25800")
+[ce11_ltp, ce11_tr, ce11_fb, ce11_fs, ce11_bn, ce11_sn, ce11_sl, ce11_ts, ce11_bp, ce11_bsl, ce11_batr, ce11_xts, ce11_xtse, ce11_xsl, ce11_xt1, ce11_xt2, ce11_xt3] = getStrikeData("NSE:NIFTY261229C25900")
+[ce12_ltp, ce12_tr, ce12_fb, ce12_fs, ce12_bn, ce12_sn, ce12_sl, ce12_ts, ce12_bp, ce12_bsl, ce12_batr, ce12_xts, ce12_xtse, ce12_xsl, ce12_xt1, ce12_xt2, ce12_xt3] = getStrikeData("NSE:NIFTY261229C26000")
+[ce13_ltp, ce13_tr, ce13_fb, ce13_fs, ce13_bn, ce13_sn, ce13_sl, ce13_ts, ce13_bp, ce13_bsl, ce13_batr, ce13_xts, ce13_xtse, ce13_xsl, ce13_xt1, ce13_xt2, ce13_xt3] = getStrikeData("NSE:NIFTY261229C26100")
+[ce14_ltp, ce14_tr, ce14_fb, ce14_fs, ce14_bn, ce14_sn, ce14_sl, ce14_ts, ce14_bp, ce14_bsl, ce14_batr, ce14_xts, ce14_xtse, ce14_xsl, ce14_xt1, ce14_xt2, ce14_xt3] = getStrikeData("NSE:NIFTY261229C26200")
+[ce15_ltp, ce15_tr, ce15_fb, ce15_fs, ce15_bn, ce15_sn, ce15_sl, ce15_ts, ce15_bp, ce15_bsl, ce15_batr, ce15_xts, ce15_xtse, ce15_xsl, ce15_xt1, ce15_xt2, ce15_xt3] = getStrikeData("NSE:NIFTY261229C26300")
+
+[pe00_ltp, pe00_tr, pe00_fb, pe00_fs, pe00_bn, pe00_sn, pe00_sl, pe00_ts, pe00_bp, pe00_bsl, pe00_batr, pe00_xts, pe00_xtse, pe00_xsl, pe00_xt1, pe00_xt2, pe00_xt3] = getStrikeData("NSE:NIFTY261229P24800")
+[pe01_ltp, pe01_tr, pe01_fb, pe01_fs, pe01_bn, pe01_sn, pe01_sl, pe01_ts, pe01_bp, pe01_bsl, pe01_batr, pe01_xts, pe01_xtse, pe01_xsl, pe01_xt1, pe01_xt2, pe01_xt3] = getStrikeData("NSE:NIFTY261229P24900")
+[pe02_ltp, pe02_tr, pe02_fb, pe02_fs, pe02_bn, pe02_sn, pe02_sl, pe02_ts, pe02_bp, pe02_bsl, pe02_batr, pe02_xts, pe02_xtse, pe02_xsl, pe02_xt1, pe02_xt2, pe02_xt3] = getStrikeData("NSE:NIFTY261229P25000")
+[pe03_ltp, pe03_tr, pe03_fb, pe03_fs, pe03_bn, pe03_sn, pe03_sl, pe03_ts, pe03_bp, pe03_bsl, pe03_batr, pe03_xts, pe03_xtse, pe03_xsl, pe03_xt1, pe03_xt2, pe03_xt3] = getStrikeData("NSE:NIFTY261229P25100")
+[pe04_ltp, pe04_tr, pe04_fb, pe04_fs, pe04_bn, pe04_sn, pe04_sl, pe04_ts, pe04_bp, pe04_bsl, pe04_batr, pe04_xts, pe04_xtse, pe04_xsl, pe04_xt1, pe04_xt2, pe04_xt3] = getStrikeData("NSE:NIFTY261229P25200")
+[pe05_ltp, pe05_tr, pe05_fb, pe05_fs, pe05_bn, pe05_sn, pe05_sl, pe05_ts, pe05_bp, pe05_bsl, pe05_batr, pe05_xts, pe05_xtse, pe05_xsl, pe05_xt1, pe05_xt2, pe05_xt3] = getStrikeData("NSE:NIFTY261229P25300")
+[pe06_ltp, pe06_tr, pe06_fb, pe06_fs, pe06_bn, pe06_sn, pe06_sl, pe06_ts, pe06_bp, pe06_bsl, pe06_batr, pe06_xts, pe06_xtse, pe06_xsl, pe06_xt1, pe06_xt2, pe06_xt3] = getStrikeData("NSE:NIFTY261229P25400")
+[pe07_ltp, pe07_tr, pe07_fb, pe07_fs, pe07_bn, pe07_sn, pe07_sl, pe07_ts, pe07_bp, pe07_bsl, pe07_batr, pe07_xts, pe07_xtse, pe07_xsl, pe07_xt1, pe07_xt2, pe07_xt3] = getStrikeData("NSE:NIFTY261229P25500")
+[pe08_ltp, pe08_tr, pe08_fb, pe08_fs, pe08_bn, pe08_sn, pe08_sl, pe08_ts, pe08_bp, pe08_bsl, pe08_batr, pe08_xts, pe08_xtse, pe08_xsl, pe08_xt1, pe08_xt2, pe08_xt3] = getStrikeData("NSE:NIFTY261229P25600")
+[pe09_ltp, pe09_tr, pe09_fb, pe09_fs, pe09_bn, pe09_sn, pe09_sl, pe09_ts, pe09_bp, pe09_bsl, pe09_batr, pe09_xts, pe09_xtse, pe09_xsl, pe09_xt1, pe09_xt2, pe09_xt3] = getStrikeData("NSE:NIFTY261229P25700")
+[pe10_ltp, pe10_tr, pe10_fb, pe10_fs, pe10_bn, pe10_sn, pe10_sl, pe10_ts, pe10_bp, pe10_bsl, pe10_batr, pe10_xts, pe10_xtse, pe10_xsl, pe10_xt1, pe10_xt2, pe10_xt3] = getStrikeData("NSE:NIFTY261229P25800")
+[pe11_ltp, pe11_tr, pe11_fb, pe11_fs, pe11_bn, pe11_sn, pe11_sl, pe11_ts, pe11_bp, pe11_bsl, pe11_batr, pe11_xts, pe11_xtse, pe11_xsl, pe11_xt1, pe11_xt2, pe11_xt3] = getStrikeData("NSE:NIFTY261229P25900")
+[pe12_ltp, pe12_tr, pe12_fb, pe12_fs, pe12_bn, pe12_sn, pe12_sl, pe12_ts, pe12_bp, pe12_bsl, pe12_batr, pe12_xts, pe12_xtse, pe12_xsl, pe12_xt1, pe12_xt2, pe12_xt3] = getStrikeData("NSE:NIFTY261229P26000")
+[pe13_ltp, pe13_tr, pe13_fb, pe13_fs, pe13_bn, pe13_sn, pe13_sl, pe13_ts, pe13_bp, pe13_bsl, pe13_batr, pe13_xts, pe13_xtse, pe13_xsl, pe13_xt1, pe13_xt2, pe13_xt3] = getStrikeData("NSE:NIFTY261229P26100")
+[pe14_ltp, pe14_tr, pe14_fb, pe14_fs, pe14_bn, pe14_sn, pe14_sl, pe14_ts, pe14_bp, pe14_bsl, pe14_batr, pe14_xts, pe14_xtse, pe14_xsl, pe14_xt1, pe14_xt2, pe14_xt3] = getStrikeData("NSE:NIFTY261229P26200")
+[pe15_ltp, pe15_tr, pe15_fb, pe15_fs, pe15_bn, pe15_sn, pe15_sl, pe15_ts, pe15_bp, pe15_bsl, pe15_batr, pe15_xts, pe15_xtse, pe15_xsl, pe15_xt1, pe15_xt2, pe15_xt3] = getStrikeData("NSE:NIFTY261229P26300")
+
+ceLtpArr     = array.from(ce00_ltp,  ce01_ltp,  ce02_ltp,  ce03_ltp,  ce04_ltp,  ce05_ltp,  ce06_ltp,  ce07_ltp,  ce08_ltp,  ce09_ltp,  ce10_ltp,  ce11_ltp,  ce12_ltp,  ce13_ltp,  ce14_ltp,  ce15_ltp)
+ceFbArr      = array.from(ce00_fb,   ce01_fb,   ce02_fb,   ce03_fb,   ce04_fb,   ce05_fb,   ce06_fb,   ce07_fb,   ce08_fb,   ce09_fb,   ce10_fb,   ce11_fb,   ce12_fb,   ce13_fb,   ce14_fb,   ce15_fb)
+ceFsArr      = array.from(ce00_fs,   ce01_fs,   ce02_fs,   ce03_fs,   ce04_fs,   ce05_fs,   ce06_fs,   ce07_fs,   ce08_fs,   ce09_fs,   ce10_fs,   ce11_fs,   ce12_fs,   ce13_fs,   ce14_fs,   ce15_fs)
+ceBuyPrcArr  = array.from(ce00_bp,   ce01_bp,   ce02_bp,   ce03_bp,   ce04_bp,   ce05_bp,   ce06_bp,   ce07_bp,   ce08_bp,   ce09_bp,   ce10_bp,   ce11_bp,   ce12_bp,   ce13_bp,   ce14_bp,   ce15_bp)
+ceBuySlArr   = array.from(ce00_bsl,  ce01_bsl,  ce02_bsl,  ce03_bsl,  ce04_bsl,  ce05_bsl,  ce06_bsl,  ce07_bsl,  ce08_bsl,  ce09_bsl,  ce10_bsl,  ce11_bsl,  ce12_bsl,  ce13_bsl,  ce14_bsl,  ce15_bsl)
+ceBuyAtrArr  = array.from(ce00_batr, ce01_batr, ce02_batr, ce03_batr, ce04_batr, ce05_batr, ce06_batr, ce07_batr, ce08_batr, ce09_batr, ce10_batr, ce11_batr, ce12_batr, ce13_batr, ce14_batr, ce15_batr)
+ceXmEntryArr = array.from(ce00_xtse, ce01_xtse, ce02_xtse, ce03_xtse, ce04_xtse, ce05_xtse, ce06_xtse, ce07_xtse, ce08_xtse, ce09_xtse, ce10_xtse, ce11_xtse, ce12_xtse, ce13_xtse, ce14_xtse, ce15_xtse)
+ceXmTsArr    = array.from(ce00_xts,  ce01_xts,  ce02_xts,  ce03_xts,  ce04_xts,  ce05_xts,  ce06_xts,  ce07_xts,  ce08_xts,  ce09_xts,  ce10_xts,  ce11_xts,  ce12_xts,  ce13_xts,  ce14_xts,  ce15_xts)
+ceXmSlArr    = array.from(ce00_xsl,  ce01_xsl,  ce02_xsl,  ce03_xsl,  ce04_xsl,  ce05_xsl,  ce06_xsl,  ce07_xsl,  ce08_xsl,  ce09_xsl,  ce10_xsl,  ce11_xsl,  ce12_xsl,  ce13_xsl,  ce14_xsl,  ce15_xsl)
+ceXmTp1Arr   = array.from(ce00_xt1,  ce01_xt1,  ce02_xt1,  ce03_xt1,  ce04_xt1,  ce05_xt1,  ce06_xt1,  ce07_xt1,  ce08_xt1,  ce09_xt1,  ce10_xt1,  ce11_xt1,  ce12_xt1,  ce13_xt1,  ce14_xt1,  ce15_xt1)
+ceXmTp2Arr   = array.from(ce00_xt2,  ce01_xt2,  ce02_xt2,  ce03_xt2,  ce04_xt2,  ce05_xt2,  ce06_xt2,  ce07_xt2,  ce08_xt2,  ce09_xt2,  ce10_xt2,  ce11_xt2,  ce12_xt2,  ce13_xt2,  ce14_xt2,  ce15_xt2)
+ceXmTp3Arr   = array.from(ce00_xt3,  ce01_xt3,  ce02_xt3,  ce03_xt3,  ce04_xt3,  ce05_xt3,  ce06_xt3,  ce07_xt3,  ce08_xt3,  ce09_xt3,  ce10_xt3,  ce11_xt3,  ce12_xt3,  ce13_xt3,  ce14_xt3,  ce15_xt3)
+
+peLtpArr     = array.from(pe00_ltp,  pe01_ltp,  pe02_ltp,  pe03_ltp,  pe04_ltp,  pe05_ltp,  pe06_ltp,  pe07_ltp,  pe08_ltp,  pe09_ltp,  pe10_ltp,  pe11_ltp,  pe12_ltp,  pe13_ltp,  pe14_ltp,  pe15_ltp)
+peFbArr      = array.from(pe00_fb,   pe01_fb,   pe02_fb,   pe03_fb,   pe04_fb,   pe05_fb,   pe06_fb,   pe07_fb,   pe08_fb,   pe09_fb,   pe10_fb,   pe11_fb,   pe12_fb,   pe13_fb,   pe14_fb,   pe15_fb)
+peFsArr      = array.from(pe00_fs,   pe01_fs,   pe02_fs,   pe03_fs,   pe04_fs,   pe05_fs,   pe06_fs,   pe07_fs,   pe08_fs,   pe09_fs,   pe10_fs,   pe11_fs,   pe12_fs,   pe13_fs,   pe14_fs,   pe15_fs)
+peBuyPrcArr  = array.from(pe00_bp,   pe01_bp,   pe02_bp,   pe03_bp,   pe04_bp,   pe05_bp,   pe06_bp,   pe07_bp,   pe08_bp,   pe09_bp,   pe10_bp,   pe11_bp,   pe12_bp,   pe13_bp,   pe14_bp,   pe15_bp)
+peBuySlArr   = array.from(pe00_bsl,  pe01_bsl,  pe02_bsl,  pe03_bsl,  pe04_bsl,  pe05_bsl,  pe06_bsl,  pe07_bsl,  pe08_bsl,  pe09_bsl,  pe10_bsl,  pe11_bsl,  pe12_bsl,  pe13_bsl,  pe14_bsl,  pe15_bsl)
+peBuyAtrArr  = array.from(pe00_batr, pe01_batr, pe02_batr, pe03_batr, pe04_batr, pe05_batr, pe06_batr, pe07_batr, pe08_batr, pe09_batr, pe10_batr, pe11_batr, pe12_batr, pe13_batr, pe14_batr, pe15_batr)
+peXmEntryArr = array.from(pe00_xtse, pe01_xtse, pe02_xtse, pe03_xtse, pe04_xtse, pe05_xtse, pe06_xtse, pe07_xtse, pe08_xtse, pe09_xtse, pe10_xtse, pe11_xtse, pe12_xtse, pe13_xtse, pe14_xtse, pe15_xtse)
+peXmTsArr    = array.from(pe00_xts,  pe01_xts,  pe02_xts,  pe03_xts,  pe04_xts,  pe05_xts,  pe06_xts,  pe07_xts,  pe08_xts,  pe09_xts,  pe10_xts,  pe11_xts,  pe12_xts,  pe13_xts,  pe14_xts,  pe15_xts)
+peXmSlArr    = array.from(pe00_xsl,  pe01_xsl,  pe02_xsl,  pe03_xsl,  pe04_xsl,  pe05_xsl,  pe06_xsl,  pe07_xsl,  pe08_xsl,  pe09_xsl,  pe10_xsl,  pe11_xsl,  pe12_xsl,  pe13_xsl,  pe14_xsl,  pe15_xsl)
+peXmTp1Arr   = array.from(pe00_xt1,  pe01_xt1,  pe02_xt1,  pe03_xt1,  pe04_xt1,  pe05_xt1,  pe06_xt1,  pe07_xt1,  pe08_xt1,  pe09_xt1,  pe10_xt1,  pe11_xt1,  pe12_xt1,  pe13_xt1,  pe14_xt1,  pe15_xt1)
+peXmTp2Arr   = array.from(pe00_xt2,  pe01_xt2,  pe02_xt2,  pe03_xt2,  pe04_xt2,  pe05_xt2,  pe06_xt2,  pe07_xt2,  pe08_xt2,  pe09_xt2,  pe10_xt2,  pe11_xt2,  pe12_xt2,  pe13_xt2,  pe14_xt2,  pe15_xt2)
+peXmTp3Arr   = array.from(pe00_xt3,  pe01_xt3,  pe02_xt3,  pe03_xt3,  pe04_xt3,  pe05_xt3,  pe06_xt3,  pe07_xt3,  pe08_xt3,  pe09_xt3,  pe10_xt3,  pe11_xt3,  pe12_xt3,  pe13_xt3,  pe14_xt3,  pe15_xt3)
+
+// ─────────────────────────────────────────────────────────────
+// IST Session, Expiry Gate & Shock-Proof Filter Helpers
+// ─────────────────────────────────────────────────────────────
+int istHour         = hour(time, IST_TZ)
+int istMinute       = minute(time, IST_TZ)
+int istMinOfDay     = istHour * 60 + istMinute
+int shockCutoffMin  = shockCutoffHour * 60 + shockCutoffMinIn
+bool inSessionWin   = (istMinOfDay >= 540) and (istMinOfDay <= 945)
+bool inTimeShockWin = markOpeningShock and (istMinOfDay < shockCutoffMin)
+int istYmd          = f_ymdFromTs(time, IST_TZ)
+
+int rawNowYmd       = f_ymdFromTs(timenow, IST_TZ)
+int nowIstHour      = hour(timenow, IST_TZ)
+int nowIstMin       = minute(timenow, IST_TZ)
+int nowIstMinOfDay  = nowIstHour * 60 + nowIstMin
+int expCutoffMin    = expiryCutoffHr * 60 + expiryCutoffMin
+int prevExpYmd      = f_expiryYmdFromCode(prevExpiry)
+bool firstExpired   = not na(prevExpYmd) and ((rawNowYmd > prevExpYmd) or (rawNowYmd == prevExpYmd and nowIstMinOfDay >= expCutoffMin))
+bool showMonitor2   = forceShowNow or (not hideUntilPrevExp) or firstExpired
+
+int marketDayTs     = f_lastMarketDayTs(timenow, IST_TZ)
+int autoMarketYmd   = f_ymdFromTs(marketDayTs, IST_TZ)
+int customYmd       = f_ymdFromTs(targetDateInp, IST_TZ)
+int activeYmd       = useCustomDate ? customYmd : autoMarketYmd
+bool isWeekendAuto  = not useCustomDate and (autoMarketYmd != rawNowYmd)
+bool isLiveSession  = not useCustomDate and (activeYmd == rawNowYmd)
+
+f_whAllowed(bool isShockRow, bool liveSess, bool trendOk, bool inRange) =>
+    showMonitor2 and sendWebhook and liveSess and (not isShockRow or sendShockWh) and trendOk and inRange
+
+f_whSkipReason(bool isShockRow, bool liveSess, bool trendOk, bool inRange) =>
+    not showMonitor2 ? "hidden_until_prev_expiry" :
+     not sendWebhook ? "sendWebhook=OFF" :
+     not liveSess ? "not_live_session" :
+     (isShockRow and not sendShockWh) ? "shock_blocked(sendShockWh=OFF)" :
+     not trendOk ? "trend_filter_blocked" :
+     not inRange ? "strike_distance_exceeded" :
+     "none"
+
+// Track main index session-start anchor for activeYmd (first bar in session window)
+var float niftyDayOpen = na
+var int   curSessionYmd   = na
+if na(curSessionYmd) or activeYmd != curSessionYmd
+    niftyDayOpen := na
+if (istYmd == activeYmd) and inSessionWin and na(niftyDayOpen) and not na(niftyLtp)
+    niftyDayOpen := niftyLtp
+
+f_numText(float v) =>
+    na(v) ? "—" : str.tostring(v, format.mintick)
+
+f_txtSize(string s) =>
+    s == "tiny" ? size.tiny : s == "normal" ? size.normal : size.small
+
+f_strikeIdx(int strike) =>
+    int idx = int((strike - BASE_STRIKE) / 100)
+    (idx >= 0 and idx <= 15) ? idx : -1
+
+// ─────────────────────────────────────────────────────────────
+// Signal Buffer for Active IST Date (Last Market Day by default)
+// ─────────────────────────────────────────────────────────────
+var int      sigSeqCounter   = 0
+var int      lastWhBarTime   = na
+
+var int[]    sigBarTimes     = array.new_int()
+var string[] sigTagId        = array.new_string()
+var string[] sigEventKey     = array.new_string()
+var int[]    sigStrikes      = array.new_int()
+var string[] sigPairs        = array.new_string()
+var bool[]   sigIsShock      = array.new_bool()
+var bool[]   sigTrendMatch   = array.new_bool()
+var bool[]   sigInRange      = array.new_bool()
+var bool[]   sigHalfProfit   = array.new_bool()
+var string[] sigTimesIst     = array.new_string()
+var float[]  sigCeLtp        = array.new_float()
+var float[]  sigPeLtp        = array.new_float()
+var float[]  sigConfPrice    = array.new_float()
+var float[]  sigEntryPrice   = array.new_float()
+var float[]  sigExitTarget   = array.new_float()
+var bool[]   sigExitSent     = array.new_bool()
+var bool[]   sigExitPending  = array.new_bool()
+var string[] sigTargetDetail = array.new_string()
+var bool[]   sigTargetMetLk  = array.new_bool()
+var float[]  sigNiftyLtp     = array.new_float()
+var float[]  sigNiftyOpen    = array.new_float()
+var string[] sigEntryHitIst  = array.new_string()
+var float[]  sigPrevLegLtp   = array.new_float()
+var bool[]   sigXmLocked     = array.new_bool()
+var bool[]   sigXmSent       = array.new_bool()
+var int[]    sigLastXmTs     = array.new_int()
+var bool[]   sigXmPendingWh  = array.new_bool()
+var float[]  sigXmEntry      = array.new_float()
+var float[]  sigXmSl         = array.new_float()
+var float[]  sigXmTp1        = array.new_float()
+var float[]  sigXmTp2        = array.new_float()
+var float[]  sigXmTp3        = array.new_float()
+
+if na(curSessionYmd) or activeYmd != curSessionYmd
+    curSessionYmd := activeYmd
+    sigSeqCounter := 0
+    lastWhBarTime := na
+    array.clear(sigBarTimes)
+    array.clear(sigTagId)
+    array.clear(sigEventKey)
+    array.clear(sigStrikes)
+    array.clear(sigPairs)
+    array.clear(sigIsShock)
+    array.clear(sigTrendMatch)
+    array.clear(sigInRange)
+    array.clear(sigHalfProfit)
+    array.clear(sigTimesIst)
+    array.clear(sigCeLtp)
+    array.clear(sigPeLtp)
+    array.clear(sigConfPrice)
+    array.clear(sigEntryPrice)
+    array.clear(sigExitTarget)
+    array.clear(sigExitSent)
+    array.clear(sigExitPending)
+    array.clear(sigTargetDetail)
+    array.clear(sigTargetMetLk)
+    array.clear(sigNiftyLtp)
+    array.clear(sigNiftyOpen)
+    array.clear(sigEntryHitIst)
+    array.clear(sigPrevLegLtp)
+    array.clear(sigXmLocked)
+    array.clear(sigXmSent)
+    array.clear(sigLastXmTs)
+    array.clear(sigXmPendingWh)
+    array.clear(sigXmEntry)
+    array.clear(sigXmSl)
+    array.clear(sigXmTp1)
+    array.clear(sigXmTp2)
+    array.clear(sigXmTp3)
+    f_logInfo("Session buffer reset for activeYmd=" + str.tostring(activeYmd) + " showMonitor2=" + str.tostring(showMonitor2))
+
+f_hasTimestamp(int barTs) =>
+    bool exists = false
+    int sz = array.size(sigBarTimes)
+    if sz > 0
+        for idx = 0 to sz - 1
+            if array.get(sigBarTimes, idx) == barTs
+                exists := true
+                break
+    exists
+
+f_hasSignalKey(int barTs, int strike, string pairCode) =>
+    bool exists = false
+    int sz = array.size(sigBarTimes)
+    if sz > 0
+        for idx = 0 to sz - 1
+            if array.get(sigBarTimes, idx) == barTs and array.get(sigStrikes, idx) == strike and array.get(sigPairs, idx) == pairCode
+                exists := true
+                break
+    exists
+
+f_hasPriorTrendTargetMet() =>
+    bool hitPrior = false
+    int sz = array.size(sigTargetMetLk)
+    if sz > 0
+        for idx = 0 to sz - 1
+            bool wasTrendFilteredOk = array.get(sigTrendMatch, idx)
+            bool wasTargetHit       = array.get(sigTargetMetLk, idx)
+            if wasTrendFilteredOk and wasTargetHit
+                hitPrior := true
+                break
+    hitPrior
+
+f_sendSupertrendWebhook(string tagId, string eventKey, int strike, string pairCode, bool isShockRow, bool inRangeRow, bool halfProfitMode, string idxTrendStr, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp) =>
+    bool   isCeBuy    = pairCode == "CE_BUY+PE_SELL"
+    string sideStr    = isCeBuy ? "CE" : "PE"
+    string ceSigLabel = isCeBuy ? "BUY" : "SELL"
+    string peSigLabel = isCeBuy ? "SELL" : "BUY"
+    string dateOnly   = str.format_time(time, "yyyy-MM-dd", IST_TZ)
+    string tsFull     = str.format_time(time, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
+
+    string payload =
+         '{"webhook_type":"supertrend_webhook"' +
+         ',"monitor_slot":2' +
+         ',"tag_id":"' + tagId + '"' +
+         ',"signal_event":"' + eventKey + '"' +
+         ',"is_shock":' + (isShockRow ? "true" : "false") +
+         ',"within_strike_dist":' + (inRangeRow ? "true" : "false") +
+         ',"half_profit_active":' + (halfProfitMode ? "true" : "false") +
+         ',"index_trend":"' + idxTrendStr + '"' +
+         ',"is_valid":"yes"' +
+         ',"meta":{"date":"' + dateOnly + '"' +
+         ',"datetime_ist":"' + tsFull + '"' +
+         ',"expiry":"' + currentExpiry + '"' +
+         ',"nifty_ltp":' + (na(spotLtp) ? "null" : str.tostring(spotLtp, format.mintick)) +
+         ',"strike":' + str.tostring(strike) +
+         ',"option_side":"' + sideStr + '"' +
+         ',"ce_symbol":"NSE:NIFTY' + currentExpiry + 'C' + str.tostring(strike) + '"' +
+         ',"pe_symbol":"NSE:NIFTY' + currentExpiry + 'P' + str.tostring(strike) + '"' +
+         ',"ce_signal":"' + ceSigLabel + '"' +
+         ',"pe_signal":"' + peSigLabel + '"' +
+         ',"pair":"' + pairCode + '"' +
+         ',"entry_model":"' + entryModel + '"' +
+         ',"ce_ltp":' + (na(cLtp) ? "null" : str.tostring(cLtp, format.mintick)) +
+         ',"pe_ltp":' + (na(pLtp) ? "null" : str.tostring(pLtp, format.mintick)) +
+         ',"confirmed_price":' + (na(confPrc) ? "null" : str.tostring(confPrc, format.mintick)) +
+         ',"entry_price":' + (na(entryPrc) ? "null" : str.tostring(entryPrc, format.mintick)) + '}}'
+
+    alert(payload, alert.freq_once_per_bar)
+    f_logInfo("WH_SENT type=supertrend tag=" + tagId + " exp=" + currentExpiry + " event=" + eventKey + " ts=" + tsFull)
+    true
+
+f_sendXmLevelsWebhook(string tagId, string eventKey, int strike, string pairCode, bool isShockRow, bool inRangeRow, bool halfProfitMode, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3) =>
+    bool   isCeBuy  = pairCode == "CE_BUY+PE_SELL"
+    string sideStr  = isCeBuy ? "CE" : "PE"
+    string dateOnly = str.format_time(time, "yyyy-MM-dd", IST_TZ)
+    string tsFull   = str.format_time(time, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
+    string xmIst    = na(xmTs) ? tsFull : (str.format_time(xmTs, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST")
+    float  effTp1   = halfProfitMode ? f_halfProfitLevel(xmEntry, xmTp1) : xmTp1
+    float  effTp2   = halfProfitMode ? f_halfProfitLevel(xmEntry, xmTp2) : xmTp2
+    float  effTp3   = halfProfitMode ? f_halfProfitLevel(xmEntry, xmTp3) : xmTp3
+    string tpLevels = f_intStr(effTp1) + "_" + f_intStr(effTp2) + "_" + f_intStr(effTp3)
+    string slLevel  = f_intStr(xmSl)
+
+    string payload =
+         '{"webhook_type":"xm_levels_webhook"' +
+         ',"monitor_slot":2' +
+         ',"tag_id":"' + tagId + '"' +
+         ',"signal_event":"' + eventKey + '"' +
+         ',"TARGET_LEVELS":"' + tpLevels + '"' +
+         ',"STOPLOSS":"' + slLevel + '"' +
+         ',"is_shock":' + (isShockRow ? "true" : "false") +
+         ',"within_strike_dist":' + (inRangeRow ? "true" : "false") +
+         ',"half_profit_active":' + (halfProfitMode ? "true" : "false") +
+         ',"is_valid":"yes"' +
+         ',"meta":{"date":"' + dateOnly + '"' +
+         ',"datetime_ist":"' + tsFull + '"' +
+         ',"xm_signal_ist":"' + xmIst + '"' +
+         ',"expiry":"' + currentExpiry + '"' +
+         ',"strike":' + str.tostring(strike) +
+         ',"option_side":"' + sideStr + '"' +
+         ',"pair":"' + pairCode + '"' +
+         ',"xm_entry_exact":' + (na(xmEntry) ? "null" : str.tostring(xmEntry, format.mintick)) +
+         ',"xm_sl_exact":' + (na(xmSl) ? "null" : str.tostring(xmSl, format.mintick)) +
+         ',"xm_tp1_exact":' + (na(effTp1) ? "null" : str.tostring(effTp1, format.mintick)) +
+         ',"xm_tp2_exact":' + (na(effTp2) ? "null" : str.tostring(effTp2, format.mintick)) +
+         ',"xm_tp3_exact":' + (na(effTp3) ? "null" : str.tostring(effTp3, format.mintick)) + '}}'
+
+    alert(payload, alert.freq_once_per_bar)
+    f_logInfo("WH_SENT type=xm_levels tag=" + tagId + " exp=" + currentExpiry + " tps=" + tpLevels + " sl=" + slLevel)
+    true
+
+f_sendExitWebhook(string tagId, string eventKey, float targetVal, bool halfProfitMode) =>
+    string payload =
+         '{"tagid":"' + tagId + '"' +
+         ',"monitor_slot":2' +
+         ',"expiry":"' + currentExpiry + '"' +
+         ',"eventid":"' + eventKey + '"' +
+         ',"target":' + f_intStr(targetVal) +
+         ',"half_profit_active":' + (halfProfitMode ? "true" : "false") +
+         ',"exit":true}'
+
+    alert(payload, alert.freq_once_per_bar)
+    f_logInfo("WH_SENT type=exit tag=" + tagId + " exp=" + currentExpiry + " target=" + f_intStr(targetVal))
+    true
+
+f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, bool trendAligned, bool inRangeRow, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp, float spotOpen, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3, bool canSendWebhook) =>
+    string fmtIst   = showSecTime ? "HH:mm:ss" : "HH:mm"
+    string tsIst    = str.format_time(time, fmtIst, IST_TZ)
+    string ymdTag   = str.format_time(time, "yyyyMMdd", IST_TZ)
+    string hmsTag   = str.format_time(time, "HHmmss", IST_TZ)
+
+    bool   isCeBuy    = pairCode == "CE_BUY+PE_SELL"
+    string sideStr    = isCeBuy ? "CE" : "PE"
+    float  buyLegLtp  = isCeBuy ? cLtp : pLtp
+    string initHitIst = (not na(entryPrc) and not na(buyLegLtp) and buyLegLtp <= entryPrc) ? tsIst : "—"
+
+    bool   priorTrendTargetHit = f_hasPriorTrendTargetMet()
+    bool   halfProfitNow       = halfProfitAfterTrendHit and priorTrendTargetHit
+
+    bool   xmMatchNow = not na(xmTs) and (xmTs >= time)
+    float  effXmTp1   = halfProfitNow ? f_halfProfitLevel(xmEntry, xmTp1) : xmTp1
+    float  effXmTp2   = halfProfitNow ? f_halfProfitLevel(xmEntry, xmTp2) : xmTp2
+    float  effXmTp3   = halfProfitNow ? f_halfProfitLevel(xmEntry, xmTp3) : xmTp3
+
+    float  exitTgt    = f_calcExitTargetCapped(entryPrc, halfProfitNow, xmMatchNow ? effXmTp3 : na)
+    string initDet    = f_targetDetailStr(false, entryPrc, exitTgt, "")
+    string idxTrendS  = f_indexTrendLabel(spotLtp, spotOpen)
+
+    string seqPad   = seqNum < 10 ? "0" + str.tostring(seqNum) : str.tostring(seqNum)
+    string tagId    = ymdTag + "-" + hmsTag + "-" + str.tostring(strike) + sideStr + "-" + seqPad
+    string eventKey = str.tostring(strike) + "_" + sideStr + "_" + f_intStr(confPrc) + "_" + f_intStr(entryPrc)
+
+    bool   sentSt     = false
+
+    array.push(sigBarTimes,     time)
+    array.push(sigTagId,        tagId)
+    array.push(sigEventKey,     eventKey)
+    array.push(sigStrikes,      strike)
+    array.push(sigPairs,        pairCode)
+    array.push(sigIsShock,      isShockRow)
+    array.push(sigTrendMatch,   trendAligned)
+    array.push(sigInRange,      inRangeRow)
+    array.push(sigHalfProfit,   halfProfitNow)
+    array.push(sigTimesIst,     tsIst)
+    array.push(sigCeLtp,        cLtp)
+    array.push(sigPeLtp,        pLtp)
+    array.push(sigConfPrice,    confPrc)
+    array.push(sigEntryPrice,   entryPrc)
+    array.push(sigExitTarget,   exitTgt)
+    array.push(sigExitSent,     false)
+    array.push(sigExitPending,  false)
+    array.push(sigTargetDetail, initDet)
+    array.push(sigTargetMetLk,  false)
+    array.push(sigNiftyLtp,     spotLtp)
+    array.push(sigNiftyOpen,    spotOpen)
+    array.push(sigEntryHitIst,  initHitIst)
+    array.push(sigPrevLegLtp,   buyLegLtp)
+    array.push(sigXmLocked,     xmMatchNow)
+    array.push(sigXmSent,       false)
+    array.push(sigLastXmTs,     xmMatchNow ? xmTs : na)
+    array.push(sigXmPendingWh,  false)
+    array.push(sigXmEntry,      xmMatchNow ? xmEntry : na)
+    array.push(sigXmSl,         xmMatchNow ? xmSl    : na)
+    array.push(sigXmTp1,        xmMatchNow ? effXmTp1 : na)
+    array.push(sigXmTp2,        xmMatchNow ? effXmTp2 : na)
+    array.push(sigXmTp3,        xmMatchNow ? effXmTp3 : na)
+
+    if canSendWebhook
+        sentSt := f_sendSupertrendWebhook(tagId, eventKey, strike, pairCode, isShockRow, inRangeRow, halfProfitNow, idxTrendS, cLtp, pLtp, confPrc, entryPrc, spotLtp)
+        if xmMatchNow
+            array.set(sigXmPendingWh, array.size(sigXmPendingWh) - 1, true)
+    else
+        f_logWarn("WH_SKIPPED type=supertrend tag=" + tagId + " reason=" + f_whSkipReason(isShockRow, isLiveSession, trendAligned, inRangeRow))
+    sentSt
+
+// Track entry_price touch/cross, lock FIRST XM BUY levels for table, send 1-to-1 XM webhook, and monitor Exit Target
+if showMonitor2 and barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
+    int storedSz = array.size(sigStrikes)
+    if storedSz > 0
+        string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
+        string tsIst  = str.format_time(time, fmtIst, IST_TZ)
+        for k = 0 to storedSz - 1
+            int    sigTs    = array.get(sigBarTimes, k)
+            string tagId    = array.get(sigTagId, k)
+            string eventKey = array.get(sigEventKey, k)
+            string hitTs    = array.get(sigEntryHitIst, k)
+            int    stk      = array.get(sigStrikes, k)
+            string pr       = array.get(sigPairs, k)
+            bool   isShock  = array.get(sigIsShock, k)
+            bool   trendOk  = f_whTrendAllowed(pr, niftyLtp, niftyDayOpen)
+            array.set(sigTrendMatch, k, trendOk)
+            bool   inRange  = f_strikeWithinDist(stk, niftyLtp, maxStrikeDist)
+            array.set(sigInRange, k, inRange)
+            bool   halfP    = array.get(sigHalfProfit, k)
+            bool   isCeBuy  = pr == "CE_BUY+PE_SELL"
+            float  entryP   = array.get(sigEntryPrice, k)
+            float  exitTgt  = array.get(sigExitTarget, k)
+            bool   exitSent = array.get(sigExitSent, k)
+            bool   exitPend = array.get(sigExitPending, k)
+            bool   tgtLk    = array.get(sigTargetMetLk, k)
+            float  prevLtp  = array.get(sigPrevLegLtp, k)
+            int    sIdx     = f_strikeIdx(stk)
+            float  curLtp   = sIdx >= 0 ? (isCeBuy ? ceLtpArr.get(sIdx) : peLtpArr.get(sIdx)) : na
+
+            if time > sigTs and hitTs == "—" and not na(entryP) and not na(curLtp)
+                bool crossedDown = not na(prevLtp) and (prevLtp > entryP) and (curLtp <= entryP)
+                bool crossedUp   = not na(prevLtp) and (prevLtp < entryP) and (curLtp >= entryP)
+                bool exactTouch  = curLtp == entryP
+                if crossedDown or crossedUp or exactTouch
+                    array.set(sigEntryHitIst, k, tsIst)
+
+            if not na(curLtp)
+                array.set(sigPrevLegLtp, k, curLtp)
+
+            bool xmLocked  = array.get(sigXmLocked, k)
+            bool xmSent    = array.get(sigXmSent, k)
+            bool pendingWh = array.get(sigXmPendingWh, k)
+            bool whAllowed = f_whAllowed(isShock, isLiveSession, trendOk, inRange)
+            float lockedXmTp3 = array.get(sigXmTp3, k)
+
+            if sIdx >= 0 and time >= sigTs
+                int   xTs    = isCeBuy ? ceXmTsArr.get(sIdx)    : peXmTsArr.get(sIdx)
+                float xEntry = isCeBuy ? ceXmEntryArr.get(sIdx) : peXmEntryArr.get(sIdx)
+                float xSl    = isCeBuy ? ceXmSlArr.get(sIdx)    : peXmSlArr.get(sIdx)
+                float xT1    = isCeBuy ? ceXmTp1Arr.get(sIdx)   : peXmTp1Arr.get(sIdx)
+                float xT2    = isCeBuy ? ceXmTp2Arr.get(sIdx)   : peXmTp2Arr.get(sIdx)
+                float xT3    = isCeBuy ? ceXmTp3Arr.get(sIdx)   : peXmTp3Arr.get(sIdx)
+
+                float effX1  = halfP ? f_halfProfitLevel(xEntry, xT1) : xT1
+                float effX2  = halfP ? f_halfProfitLevel(xEntry, xT2) : xT2
+                float effX3  = halfP ? f_halfProfitLevel(xEntry, xT3) : xT3
+
+                if not xmLocked and not na(xTs) and xTs >= sigTs
+                    array.set(sigXmLocked, k, true)
+                    array.set(sigLastXmTs, k, xTs)
+                    array.set(sigXmEntry,  k, xEntry)
+                    array.set(sigXmSl,     k, xSl)
+                    array.set(sigXmTp1,    k, effX1)
+                    array.set(sigXmTp2,    k, effX2)
+                    array.set(sigXmTp3,    k, effX3)
+                    xmLocked := true
+                    lockedXmTp3 := effX3
+
+                if xmLocked and not xmSent and whAllowed
+                    if na(lastWhBarTime) or time > lastWhBarTime
+                        int   curTs    = array.get(sigLastXmTs, k)
+                        float curEntry = array.get(sigXmEntry, k)
+                        float curSl    = array.get(sigXmSl, k)
+                        float curT1    = array.get(sigXmTp1, k)
+                        float curT2    = array.get(sigXmTp2, k)
+                        float curT3    = array.get(sigXmTp3, k)
+                        bool sentXm = f_sendXmLevelsWebhook(tagId, eventKey, stk, pr, isShock, inRange, halfP, curTs, curEntry, curSl, curT1, curT2, curT3)
+                        if sentXm
+                            lastWhBarTime := time
+                            array.set(sigXmSent,      k, true)
+                            array.set(sigXmPendingWh, k, false)
+                    else
+                        array.set(sigXmPendingWh, k, true)
+                else if pendingWh and not xmSent and whAllowed and (na(lastWhBarTime) or time > lastWhBarTime)
+                    int   curTs    = array.get(sigLastXmTs, k)
+                    float curEntry = array.get(sigXmEntry, k)
+                    float curSl    = array.get(sigXmSl, k)
+                    float curT1    = array.get(sigXmTp1, k)
+                    float curT2    = array.get(sigXmTp2, k)
+                    float curT3    = array.get(sigXmTp3, k)
+                    bool sentXm = f_sendXmLevelsWebhook(tagId, eventKey, stk, pr, isShock, inRange, halfP, curTs, curEntry, curSl, curT1, curT2, curT3)
+                    if sentXm
+                        lastWhBarTime := time
+                        array.set(sigXmSent,      k, true)
+                        array.set(sigXmPendingWh, k, false)
+
+            float calcExitTgt = f_calcExitTargetCapped(entryP, halfP, lockedXmTp3)
+            float activeTgt   = na(exitTgt) ? calcExitTgt : (not na(calcExitTgt) and calcExitTgt < exitTgt ? calcExitTgt : exitTgt)
+            if not na(activeTgt) and (na(exitTgt) or activeTgt != exitTgt)
+                array.set(sigExitTarget, k, activeTgt)
+
+            if not tgtLk
+                array.set(sigTargetDetail, k, f_targetDetailStr(false, entryP, activeTgt, ""))
+
+            if not exitSent and not na(activeTgt) and time > sigTs
+                bool hitTargetNow = not na(curLtp) and curLtp >= activeTgt
+                string detailStr  = f_targetDetailStr(true, entryP, activeTgt, tsIst)
+                if hitTargetNow and not tgtLk
+                    array.set(sigTargetDetail, k, detailStr)
+                    array.set(sigTargetMetLk,  k, true)
+                    tgtLk := true
+                if hitTargetNow or exitPend
+                    if whAllowed
+                        if na(lastWhBarTime) or time > lastWhBarTime
+                            bool sentEx = f_sendExitWebhook(tagId, eventKey, activeTgt, halfP)
+                            if sentEx
+                                lastWhBarTime := time
+                                array.set(sigExitSent,    k, true)
+                                array.set(sigExitPending, k, false)
+                                if not tgtLk
+                                    array.set(sigTargetDetail, k, detailStr)
+                                    array.set(sigTargetMetLk,  k, true)
+                        else
+                            array.set(sigExitPending, k, true)
+
+bool barAllowed = not requireConf or barstate.isconfirmed
+bool dateMatch  = (istYmd == activeYmd)
+
+if showMonitor2 and enableMatch and dateMatch and inSessionWin and barAllowed
+    if uniqueTsOnly
+        if not f_hasTimestamp(time) and array.size(sigStrikes) < maxSignals
+            int    bestIdx    = -1
+            int    bestStrike = 0
+            string bestPair   = ""
+            bool   bestShock  = false
+            float  bestDist   = 1e18
+
+            for i = 0 to 15
+                int strike = BASE_STRIKE + i * 100
+                int ceFb = ceFbArr.get(i)
+                int ceFs = ceFsArr.get(i)
+                int peFb = peFbArr.get(i)
+                int peFs = peFsArr.get(i)
+                bool pairCeBuyPeSell = (ceFb >= 1) and (peFs >= 1)
+                bool pairPeBuyCeSell = (peFb >= 1) and (ceFs >= 1)
+                if pairCeBuyPeSell or pairPeBuyCeSell
+                    string pairCode = pairCeBuyPeSell ? "CE_BUY+PE_SELL" : "PE_BUY+CE_SELL"
+                    bool   holdFail = pairCeBuyPeSell ? (ceFb == 2 or peFs == 2) : (peFb == 2 or ceFs == 2)
+                    bool   isShock  = inTimeShockWin or holdFail
+                    float  dist     = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
+                    if dist < bestDist
+                        bestDist   := dist
+                        bestIdx    := i
+                        bestStrike := strike
+                        bestPair   := pairCode
+                        bestShock  := isShock
+
+            if bestIdx >= 0
+                bool   isCeBuy    = bestPair == "CE_BUY+PE_SELL"
+                float  confPrc    = isCeBuy ? ceBuyPrcArr.get(bestIdx)  : peBuyPrcArr.get(bestIdx)
+                float  buySlVal   = isCeBuy ? ceBuySlArr.get(bestIdx)   : peBuySlArr.get(bestIdx)
+                float  buyAtrVal  = isCeBuy ? ceBuyAtrArr.get(bestIdx)  : peBuyAtrArr.get(bestIdx)
+                float  entryPrc   = f_calcEntryPrice(confPrc, buySlVal, buyAtrVal)
+                int    xmTs       = isCeBuy ? ceXmTsArr.get(bestIdx)    : peXmTsArr.get(bestIdx)
+                float  xmEntry    = isCeBuy ? ceXmEntryArr.get(bestIdx) : peXmEntryArr.get(bestIdx)
+                float  xmSl       = isCeBuy ? ceXmSlArr.get(bestIdx)    : peXmSlArr.get(bestIdx)
+                float  xmT1       = isCeBuy ? ceXmTp1Arr.get(bestIdx)   : peXmTp1Arr.get(bestIdx)
+                float  xmT2       = isCeBuy ? ceXmTp2Arr.get(bestIdx)   : peXmTp2Arr.get(bestIdx)
+                float  xmT3       = isCeBuy ? ceXmTp3Arr.get(bestIdx)   : peXmTp3Arr.get(bestIdx)
+                bool   trendOk    = f_whTrendAllowed(bestPair, niftyLtp, niftyDayOpen)
+                bool   inRange    = f_strikeWithinDist(bestStrike, niftyLtp, maxStrikeDist)
+                bool   allowWhNow = f_whAllowed(bestShock, isLiveSession, trendOk, inRange)
+                sigSeqCounter += 1
+                bool   sentSt     = f_storeSignal(sigSeqCounter, bestStrike, bestPair, bestShock, trendOk, inRange, ceLtpArr.get(bestIdx), peLtpArr.get(bestIdx), confPrc, entryPrc, niftyLtp, niftyDayOpen, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
+                if sentSt
+                    lastWhBarTime := time
+    else
+        for i = 0 to 15
+            int strike = BASE_STRIKE + i * 100
+            int ceFb = ceFbArr.get(i)
+            int ceFs = ceFsArr.get(i)
+            int peFb = peFbArr.get(i)
+            int peFs = peFsArr.get(i)
+            bool pairCeBuyPeSell = (ceFb >= 1) and (peFs >= 1)
+            bool pairPeBuyCeSell = (peFb >= 1) and (ceFs >= 1)
+            if pairCeBuyPeSell or pairPeBuyCeSell
+                string pairCode = pairCeBuyPeSell ? "CE_BUY+PE_SELL" : "PE_BUY+CE_SELL"
+                if not f_hasSignalKey(time, strike, pairCode) and array.size(sigStrikes) < maxSignals
+                    bool   isCeBuy    = pairCode == "CE_BUY+PE_SELL"
+                    bool   holdFail   = pairCeBuyPeSell ? (ceFb == 2 or peFs == 2) : (peFb == 2 or ceFs == 2)
+                    bool   isShock    = inTimeShockWin or holdFail
+                    float  confPrc    = isCeBuy ? ceBuyPrcArr.get(i)  : peBuyPrcArr.get(i)
+                    float  buySlVal   = isCeBuy ? ceBuySlArr.get(i)   : peBuySlArr.get(i)
+                    float  buyAtrVal  = isCeBuy ? ceBuyAtrArr.get(i)  : peBuyAtrArr.get(i)
+                    float  entryPrc   = f_calcEntryPrice(confPrc, buySlVal, buyAtrVal)
+                    int    xmTs       = isCeBuy ? ceXmTsArr.get(i)    : peXmTsArr.get(i)
+                    float  xmEntry    = isCeBuy ? ceXmEntryArr.get(i) : peXmEntryArr.get(i)
+                    float  xmSl       = isCeBuy ? ceXmSlArr.get(i)    : peXmSlArr.get(i)
+                    float  xmT1       = isCeBuy ? ceXmTp1Arr.get(i)   : peXmTp1Arr.get(i)
+                    float  xmT2       = isCeBuy ? ceXmTp2Arr.get(i)   : peXmTp2Arr.get(i)
+                    float  xmT3       = isCeBuy ? ceXmTp3Arr.get(i)   : peXmTp3Arr.get(i)
+                    bool   trendOk    = f_whTrendAllowed(pairCode, niftyLtp, niftyDayOpen)
+                    bool   inRange    = f_strikeWithinDist(strike, niftyLtp, maxStrikeDist)
+                    bool   allowWhNow = f_whAllowed(isShock, isLiveSession, trendOk, inRange)
+                    sigSeqCounter += 1
+                    bool   sentSt     = f_storeSignal(sigSeqCounter, strike, pairCode, isShock, trendOk, inRange, ceLtpArr.get(i), peLtpArr.get(i), confPrc, entryPrc, niftyLtp, niftyDayOpen, xmTs, xmEntry, xmSl, xmT1, xmT2, xmT3, allowWhNow)
+                    if sentSt
+                        lastWhBarTime := time
+
+// ─────────────────────────────────────────────────────────────
+// 4 Tables (hidden until showMonitor2 is true):
+//   tbl1 -> bottom_left, tbl2 -> bottom_center
+//   tbl3 -> bottom_right, tbl4 -> top_right
+// ─────────────────────────────────────────────────────────────
+var table tbl1 = table.new(position.bottom_left,   14, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl2 = table.new(position.bottom_center, 14, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl3 = table.new(position.bottom_right,  14, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl4 = table.new(position.top_right,     14, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+
+f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, string tSize, string hdrMeta, bool forceEmpty) =>
+    table.clear(tbl, 0, 0, 13, 25)
+    int totalStored  = math.min(array.size(sigStrikes), maxSignals)
+    int countInChunk = (not forceEmpty and startIdx < totalStored) ? math.min(endIdx, totalStored) - startIdx : 0
+    int maxAllowed   = math.min(capRows, 25)
+
+    if (countInChunk == 0 or forceEmpty) and not showEmptyT
+        na
+    else
+        string title = "P" + str.tostring(chunkIdx) + " (" + str.tostring(startIdx + 1) + "-" + str.tostring(startIdx + maxAllowed) + ")" + hdrMeta
+        table.cell(tbl, 0,  0, "#",             text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 1,  0, title,           text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 2,  0, "Pair",          text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 3,  0, "CE / PE",       text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 4,  0, "Conf Price",    text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 5,  0, "Entry Price",   text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 6,  0, "XM Entry",      text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 7,  0, "XM SL",         text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 8,  0, "XM TPs",        text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 9,  0, "Spot (N)",      text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 10, 0, "Index Trend",   text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 11, 0, "Time (IST)",    text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 12, 0, "Entry Time",    text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 13, 0, "Target Detail", text_color=color.white, bgcolor=color.black, text_size=tSize)
+
+        if countInChunk == 0
+            for c = 0 to 13
+                table.cell(tbl, c, 1, c == 1 ? "No signals in block" : "—", text_color=color.gray, bgcolor=color.black, text_size=tSize)
+        else
+            for offset = 0 to countInChunk - 1
+                int    idx       = startIdx + offset
+                int    rowNum    = offset + 1
+                bool   isShock   = array.get(sigIsShock, idx)
+                bool   trendOk   = array.get(sigTrendMatch, idx)
+                bool   inRange   = array.get(sigInRange, idx)
+                bool   halfP     = array.get(sigHalfProfit, idx)
+                int    stk       = array.get(sigStrikes, idx)
+                string pr        = array.get(sigPairs, idx)
+                float  spotVal   = array.get(sigNiftyLtp, idx)
+                float  openVal   = array.get(sigNiftyOpen, idx)
+                int    trDir     = f_indexTrendDir(spotVal, openVal)
+                string idxTrend  = f_indexTrendLabel(spotVal, openVal)
+
+                color  bg        = color.black
+                string prTag     = (filterWhByTrend and not trendOk ? " [FLT]" : "") + (not inRange ? " [DST]" : "") + (halfP ? " [1/2P]" : "")
+                string prLabel   = (isShock ? pr + " [SHK]" : pr) + prTag
+                float  ceVal     = array.get(sigCeLtp, idx)
+                float  peVal     = array.get(sigPeLtp, idx)
+                float  confVal   = array.get(sigConfPrice, idx)
+                float  entrVal   = array.get(sigEntryPrice, idx)
+                float  xEntryVal = array.get(sigXmEntry, idx)
+                float  xSlVal    = array.get(sigXmSl, idx)
+                float  xT1Val    = array.get(sigXmTp1, idx)
+                float  xT2Val    = array.get(sigXmTp2, idx)
+                float  xT3Val    = array.get(sigXmTp3, idx)
+
+                color  idxTrTxt  = trDir == 1 ? color.lime : trDir == -1 ? color.red : color.silver
+                color  pairTxt   = isShock ? color.orange : (not inRange ? color.gray : (filterWhByTrend and not trendOk ? color.purple : (pr == "CE_BUY+PE_SELL" ? color.lime : color.red)))
+
+                string tIst      = array.get(sigTimesIst, idx)
+                string hitIst    = array.get(sigEntryHitIst, idx)
+                float  exitVal   = array.get(sigExitTarget, idx)
+                float  calcExit  = na(exitVal) ? f_calcExitTargetCapped(entrVal, halfP, xT3Val) : exitVal
+                string tgtDetRaw = array.get(sigTargetDetail, idx)
+                bool   isTgtMet  = array.get(sigTargetMetLk, idx) or str.startswith(tgtDetRaw, "yes/")
+                string tgtDet    = str.length(tgtDetRaw) > 0 ? tgtDetRaw : f_targetDetailStr(isTgtMet, entrVal, calcExit, "")
+                string tpStr     = f_numText(xT1Val) + " / " + f_numText(xT2Val) + " / " + f_numText(xT3Val)
+
+                table.cell(tbl, 0,  rowNum, str.tostring(idx + 1), text_color=isShock ? color.orange : color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_center)
+                table.cell(tbl, 1,  rowNum, str.tostring(stk),     text_color=color.white,  bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 2,  rowNum, prLabel,                 text_color=pairTxt,      bgcolor=bg, text_size=tSize, text_halign=text.align_center)
+                table.cell(tbl, 3,  rowNum, f_numText(ceVal) + " / " + f_numText(peVal), text_color=color.yellow, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 4,  rowNum, f_numText(confVal),    text_color=color.lime,   bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 5,  rowNum, f_numText(entrVal),    text_color=color.orange, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 6,  rowNum, f_numText(xEntryVal),  text_color=color.orange, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 7,  rowNum, f_numText(xSlVal),     text_color=color.red,    bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 8,  rowNum, tpStr,                   text_color=color.lime,   bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 9,  rowNum, f_numText(spotVal),    text_color=color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 10, rowNum, idxTrend,                text_color=idxTrTxt,     bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 11, rowNum, tIst,                    text_color=isShock ? color.orange : color.aqua, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 12, rowNum, hitIst,                  text_color=hitIst != "—" ? color.teal : color.white, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 13, rowNum, tgtDet,                  text_color=isTgtMet ? color.lime : color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+
+if barstate.islast
+    if not showMonitor2
+        table.clear(tbl1, 0, 0, 13, 25)
+        table.clear(tbl2, 0, 0, 13, 25)
+        table.clear(tbl3, 0, 0, 13, 25)
+        table.clear(tbl4, 0, 0, 13, 25)
+    else
+        string tSize       = f_txtSize(tblSizeOpt)
+        string modeTag     = useCustomDate ? " [ADV]" : (isWeekendAuto ? " [LAST MKT]" : " [TODAY]")
+        string hdrDate     = na(curSessionYmd) ? "" : " " + str.tostring(curSessionYmd) + modeTag
+        string hdrExp      = " | EXP:" + currentExpiry
+        string hdrSpot     = na(niftyLtp) ? "" : " | N:" + str.tostring(niftyLtp, format.mintick)
+        string hdrTrend    = (na(niftyLtp) or na(niftyDayOpen)) ? "" : " (" + (niftyLtp > niftyDayOpen ? "BULL +" : niftyLtp < niftyDayOpen ? "BEAR " : "FLAT ") + f_intStr(niftyLtp - niftyDayOpen) + ")"
+        string hdrMeta     = hdrDate + hdrExp + hdrSpot + hdrTrend
+        int    cap         = math.min(rowsPerTable, 25)
+        int    totalStored = math.min(array.size(sigStrikes), maxSignals)
+
+        int s1 = 0
+        int e1 = math.min(cap, maxSignals)
+        int s2 = e1
+        int e2 = math.min(s2 + cap, maxSignals)
+        int s3 = e2
+        int e3 = math.min(s3 + cap, maxSignals)
+        int s4 = e3
+        int e4 = math.min(s4 + cap, maxSignals)
+
+        bool hasC2 = totalStored > s2
+        bool hasC3 = totalStored > s3
+        bool hasC4 = totalStored > s4
+
+        if not hasC2
+            f_renderChunk(tbl3, 1, s1, e1, cap, tSize, hdrMeta, false)
+            f_renderChunk(tbl2, 2, s2, e2, cap, tSize, hdrMeta, true)
+            f_renderChunk(tbl1, 3, s3, e3, cap, tSize, hdrMeta, true)
+            f_renderChunk(tbl4, 4, s4, e4, cap, tSize, hdrMeta, true)
+        else if not hasC3
+            f_renderChunk(tbl3, 1, s1, e1, cap, tSize, hdrMeta, false)
+            f_renderChunk(tbl2, 2, s2, e2, cap, tSize, hdrMeta, false)
+            f_renderChunk(tbl1, 3, s3, e3, cap, tSize, hdrMeta, true)
+            f_renderChunk(tbl4, 4, s4, e4, cap, tSize, hdrMeta, true)
+        else if not hasC4
+            f_renderChunk(tbl3, 1, s1, e1, cap, tSize, hdrMeta, false)
+            f_renderChunk(tbl2, 2, s2, e2, cap, tSize, hdrMeta, false)
+            f_renderChunk(tbl1, 3, s3, e3, cap, tSize, hdrMeta, false)
+            f_renderChunk(tbl4, 4, s4, e4, cap, tSize, hdrMeta, true)
+        else
+            f_renderChunk(tbl3, 1, s1, e1, cap, tSize, hdrMeta, false)
+            f_renderChunk(tbl2, 2, s2, e2, cap, tSize, hdrMeta, false)
+            f_renderChunk(tbl1, 3, s3, e3, cap, tSize, hdrMeta, false)
+            f_renderChunk(tbl4, 4, s4, e4, cap, tSize, hdrMeta, false)
