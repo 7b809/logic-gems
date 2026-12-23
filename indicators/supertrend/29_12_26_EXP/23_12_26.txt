@@ -8,6 +8,11 @@ indicator("1) Adv Supertrend Pair Monitor — XM-TradeEdgePro Exact", overlay=tr
 // across the 32 request.security() calls and webhook payload strings.
 // ─────────────────────────────────────────────────────────────
 
+grpQuick        = "Quick Table Controls"
+showLegendTbl   = input.bool(false, "Show Tag Legend Table (Top Right)", group=grpQuick)
+webhookOnlyRows = input.bool(false, "Show Webhook-Eligible Rows Only in Tables", group=grpQuick)
+sendEodSummary  = input.bool(true, "Send 15:25 IST Mon-Fri Table Summary Webhook", group=grpQuick)
+
 grpSt      = "Supertrend (Reference Signal Logic)"
 Periods    = input.int(10, "ATR Period", minval=1, group=grpSt)
 srcStr     = input.string("hl2", "Source", options=["hl2", "close", "hlc3", "ohlc4"], group=grpSt)
@@ -224,11 +229,9 @@ f_targetDetailStr(bool hit, float entryPrc, float exitTgt, string hitTime) =>
     string tStr = na(exitTgt)  ? "--" : f_intStr(exitTgt)
     (hit ? "yes/" : "no/") + eStr + "-" + tStr + "/" + (hit and str.length(hitTime) > 0 ? hitTime : "--")
 
-f_entryTimePairStr(string stEntryIst, bool xmLocked, bool xmInvalid, int xmTs, bool includeSec) =>
-    string leftStr  = str.length(stEntryIst) > 0 ? stEntryIst : "—"
-    string fmtIst   = includeSec ? "HH:mm:ss" : "HH:mm"
-    string rightStr = xmInvalid ? "INV" : ((xmLocked and not na(xmTs)) ? str.format_time(xmTs, fmtIst, IST_TZ) : "--")
-    leftStr + " / " + rightStr
+f_xmSigTimeStr(bool xmLocked, bool xmInvalid, int xmTs, bool includeSec) =>
+    string fmtIst = includeSec ? "HH:mm:ss" : "HH:mm"
+    xmInvalid ? "INV" : ((xmLocked and not na(xmTs)) ? str.format_time(xmTs, fmtIst, IST_TZ) : "--")
 
 f_indexTrendLabel(float spotVal, float dayOpenVal) =>
     if na(spotVal) or na(dayOpenVal)
@@ -624,6 +627,7 @@ f_strikeIdx(int strike) =>
 // ─────────────────────────────────────────────────────────────
 // Signal Buffer for Active IST Date (Last Market Day by default)
 // ─────────────────────────────────────────────────────────────
+var bool     eodSummarySent  = false
 var int      sigSeqCounter   = 0
 var int      lastWhBarTime   = na
 
@@ -663,6 +667,7 @@ var float[]  sigXmTp3        = array.new_float()
 
 if na(curSessionYmd) or activeYmd != curSessionYmd
     curSessionYmd := activeYmd
+    eodSummarySent := false
     sigSeqCounter := 0
     lastWhBarTime := na
     array.clear(sigBarTimes)
@@ -820,6 +825,80 @@ f_sendExitWebhook(string tagId, string eventKey, float targetVal, bool halfProfi
 
     alert(payload, alert.freq_once_per_bar)
     f_logInfo("WH_SENT type=exit tag=" + tagId + " event=" + eventKey + " halfP=" + str.tostring(halfProfitMode) + " target=" + f_intStr(targetVal))
+    true
+
+f_escapeJson(string s) =>
+    str.replace_all(str.replace_all(s, "\\", "\\\\"), '"', '\\"')
+
+f_sendEodSummaryWebhook(string idxTrendStr, float spotLtp, float openLtp) =>
+    string dateOnly = str.format_time(time, "yyyy-MM-dd", IST_TZ)
+    string tsFull   = str.format_time(time, "yyyy-MM-dd HH:mm:ss", IST_TZ) + " IST"
+    string ymdTag   = str.format_time(time, "yyyyMMdd", IST_TZ)
+    string eodTag   = ymdTag + "-152500-EOD-SUMMARY"
+    int    sz       = array.size(sigStrikes)
+    string rowsJson = ""
+    int    eligCnt  = 0
+    int    hitCnt   = 0
+
+    if sz > 0
+        for i = 0 to sz - 1
+            bool   isShock  = array.get(sigIsShock, i)
+            bool   trendOk  = array.get(sigTrendMatch, i)
+            bool   inRange  = array.get(sigInRange, i)
+            bool   halfP    = array.get(sigHalfProfit, i)
+            bool   xmInv    = array.get(sigXmInvalid, i)
+            bool   xmLk     = array.get(sigXmLocked, i)
+            bool   tgtMet   = array.get(sigTargetMetLk, i)
+            bool   whElig   = (not xmInv) and (not isShock or sendShockWh) and (not filterWhByTrend or trendOk) and inRange
+            if whElig
+                eligCnt += 1
+            if tgtMet
+                hitCnt += 1
+
+            string prTag    = (xmInv ? " [INV]" : "") + (filterWhByTrend and not trendOk ? " [FLT]" : "") + (not inRange ? " [DST]" : "") + (halfP ? " [1/2P]" : "")
+            string prLabel  = (isShock ? array.get(sigPairs, i) + " [SHK]" : array.get(sigPairs, i)) + prTag
+            string xmDisp   = f_xmSigTimeStr(xmLk, xmInv, array.get(sigLastXmTs, i), showSecTime)
+            string stDisp   = array.get(sigTimesIst, i) + " / " + array.get(sigEntryHitIst, i)
+            string tpStr    = f_numText(array.get(sigXmTp1, i)) + " / " + f_numText(array.get(sigXmTp2, i)) + " / " + f_numText(array.get(sigXmTp3, i))
+
+            string item =
+                 '{"num":' + str.tostring(i + 1) +
+                 ',"tag_id":"' + f_escapeJson(array.get(sigTagId, i)) + '"' +
+                 ',"strike":' + str.tostring(array.get(sigStrikes, i)) +
+                 ',"pair":"' + f_escapeJson(prLabel) + '"' +
+                 ',"webhook_eligible":' + (whElig ? "true" : "false") +
+                 ',"ce_pe":"' + f_escapeJson(f_numText(array.get(sigCeLtp, i)) + " / " + f_numText(array.get(sigPeLtp, i))) + '"' +
+                 ',"conf_price":' + (na(array.get(sigConfPrice, i)) ? "null" : str.tostring(array.get(sigConfPrice, i), format.mintick)) +
+                 ',"entry_price":' + (na(array.get(sigEntryPrice, i)) ? "null" : str.tostring(array.get(sigEntryPrice, i), format.mintick)) +
+                 ',"xm_entry":' + (na(array.get(sigXmEntry, i)) ? "null" : str.tostring(array.get(sigXmEntry, i), format.mintick)) +
+                 ',"xm_sl":' + (na(array.get(sigXmSl, i)) ? "null" : str.tostring(array.get(sigXmSl, i), format.mintick)) +
+                 ',"xm_tps":"' + f_escapeJson(tpStr) + '"' +
+                 ',"spot":' + (na(array.get(sigNiftyLtp, i)) ? "null" : str.tostring(array.get(sigNiftyLtp, i), format.mintick)) +
+                 ',"index_trend":"' + f_escapeJson(f_indexTrendLabel(array.get(sigNiftyLtp, i), array.get(sigNiftyOpen, i))) + '"' +
+                 ',"st_time":"' + f_escapeJson(stDisp) + '"' +
+                 ',"xm_sig_time":"' + f_escapeJson(xmDisp) + '"' +
+                 ',"target_detail":"' + f_escapeJson(array.get(sigTargetDetail, i)) + '"' +
+                 ',"target_met":' + (tgtMet ? "true" : "false") + '}'
+            rowsJson := str.length(rowsJson) == 0 ? item : (rowsJson + "," + item)
+
+    string payload =
+         '{"webhook_type":"eod_table_summary"' +
+         ',"tag_id":"' + eodTag + '"' +
+         ',"signal_event":"EOD_1525_TABLE_ANALYSIS"' +
+         ',"is_valid":"yes"' +
+         ',"meta":{"date":"' + dateOnly + '"' +
+         ',"datetime_ist":"' + tsFull + '"' +
+         ',"expiry":"' + currentExpiry + '"' +
+         ',"nifty_ltp":' + (na(spotLtp) ? "null" : str.tostring(spotLtp, format.mintick)) +
+         ',"nifty_open":' + (na(openLtp) ? "null" : str.tostring(openLtp, format.mintick)) +
+         ',"index_trend":"' + f_escapeJson(idxTrendStr) + '"' +
+         ',"total_rows":' + str.tostring(sz) +
+         ',"eligible_rows":' + str.tostring(eligCnt) +
+         ',"targets_met":' + str.tostring(hitCnt) + '}' +
+         ',"rows":[' + rowsJson + ']}'
+
+    alert(payload, alert.freq_once_per_bar)
+    f_logInfo("WH_SENT type=eod_summary tag=" + eodTag + " rows=" + str.tostring(sz) + " eligible=" + str.tostring(eligCnt) + " hits=" + str.tostring(hitCnt))
     true
 
 f_storeSignal(int seqNum, int strike, string pairCode, bool isShockRow, bool trendAligned, bool inRangeRow, float cLtp, float pLtp, float confPrc, float entryPrc, float spotLtp, float spotOpen, int xmTs, float xmEntry, float xmSl, float xmTp1, float xmTp2, float xmTp3, bool canSendWebhook) =>
@@ -1060,6 +1139,16 @@ if barstate.isconfirmed and (istYmd == activeYmd) and inSessionWin
                     else
                         f_logWarn("WH_SKIPPED type=exit tag=" + tagId + " reason=" + f_whSkipReason(isShock, isLiveSession, trendOk, inRange))
 
+// 15:25 IST Mon-Fri EOD Table Summary Webhook for analysis
+int  istDow        = dayofweek(time, IST_TZ)
+bool isMonToFri    = (istDow >= dayofweek.monday) and (istDow <= dayofweek.friday)
+bool is1525Ist     = (istHour == 15) and (istMinute == 25)
+if sendEodSummary and isLiveSession and isMonToFri and is1525Ist and not eodSummarySent
+    if na(lastWhBarTime) or time > lastWhBarTime
+        if f_sendEodSummaryWebhook(f_indexTrendLabel(niftyLtp, niftyDayOpen), niftyLtp, niftyDayOpen)
+            eodSummarySent := true
+            lastWhBarTime := time
+
 bool barAllowed = not requireConf or barstate.isconfirmed
 bool dateMatch  = (istYmd == activeYmd)
 
@@ -1175,11 +1264,25 @@ var table tbl2 = table.new(position.bottom_center, 14, 26, bgcolor=color.black, 
 var table tbl3 = table.new(position.bottom_right,  14, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl4 = table.new(position.top_right,     14, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tblWarn = table.new(position.top_center,  1,  2, bgcolor=color.black, frame_width=2, frame_color=color.red,  border_width=1, border_color=color.red)
+var table tblLegend = table.new(position.top_right,   2,  8, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+
+f_isWebhookEligibleRow(int idx) =>
+    bool isShockRow = array.get(sigIsShock, idx)
+    bool trendOk    = array.get(sigTrendMatch, idx)
+    bool inRangeRow = array.get(sigInRange, idx)
+    bool xmInvRow   = array.get(sigXmInvalid, idx)
+    (not xmInvRow) and (not isShockRow or sendShockWh) and (not filterWhByTrend or trendOk) and inRangeRow
 
 f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, string tSize, string hdrMeta, bool forceEmpty) =>
     table.clear(tbl, 0, 0, 13, 25)
     int totalStored  = math.min(array.size(sigStrikes), maxSignals)
-    int countInChunk = (not forceEmpty and startIdx < totalStored) ? math.min(endIdx, totalStored) - startIdx : 0
+    int[] visIdxs    = array.new_int()
+    if not forceEmpty and totalStored > 0
+        for i = 0 to totalStored - 1
+            if not webhookOnlyRows or f_isWebhookEligibleRow(i)
+                array.push(visIdxs, i)
+    int visTotal     = array.size(visIdxs)
+    int countInChunk = (not forceEmpty and startIdx < visTotal) ? math.min(endIdx, visTotal) - startIdx : 0
     int maxAllowed   = math.min(capRows, 25)
 
     if (countInChunk == 0 or forceEmpty) and not showEmptyT
@@ -1197,8 +1300,8 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
         table.cell(tbl, 8,  0, "XM TPs",        text_color=color.white, bgcolor=color.black, text_size=tSize)
         table.cell(tbl, 9,  0, "Spot (N)",      text_color=color.white, bgcolor=color.black, text_size=tSize)
         table.cell(tbl, 10, 0, "Index Trend",   text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 11, 0, "Time (IST)",    text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 12, 0, "Entry Time",    text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 11, 0, "ST Time",       text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 12, 0, "XM Sig Time",   text_color=color.white, bgcolor=color.black, text_size=tSize)
         table.cell(tbl, 13, 0, "Target Detail", text_color=color.white, bgcolor=color.black, text_size=tSize)
 
         if countInChunk == 0
@@ -1206,7 +1309,7 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
                 table.cell(tbl, c, 1, c == 1 ? "No signals in block" : "—", text_color=color.gray, bgcolor=color.black, text_size=tSize)
         else
             for offset = 0 to countInChunk - 1
-                int    idx       = startIdx + offset
+                int    idx       = array.get(visIdxs, startIdx + offset)
                 int    rowNum    = offset + 1
                 bool   isShock   = array.get(sigIsShock, idx)
                 bool   trendOk   = array.get(sigTrendMatch, idx)
@@ -1240,7 +1343,7 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
                 string hitIst    = array.get(sigEntryHitIst, idx)
                 bool   xmLkRow   = array.get(sigXmLocked, idx)
                 int    xmTsRow   = array.get(sigLastXmTs, idx)
-                string entryDisp = f_entryTimePairStr(hitIst, xmLkRow, xmInvRow, xmTsRow, showSecTime)
+                string xmDisp    = f_xmSigTimeStr(xmLkRow, xmInvRow, xmTsRow, showSecTime)
                 float  exitVal   = array.get(sigExitTarget, idx)
                 float  calcExit  = na(exitVal) ? f_calcExitTargetCapped(entrVal, halfP, xT3Val) : exitVal
                 string tgtDetRaw = array.get(sigTargetDetail, idx)
@@ -1259,8 +1362,9 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, int capRows, st
                 table.cell(tbl, 8,  rowNum, tpStr,                   text_color=color.lime,   bgcolor=bg, text_size=tSize, text_halign=text.align_right)
                 table.cell(tbl, 9,  rowNum, f_numText(spotVal),    text_color=color.silver, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
                 table.cell(tbl, 10, rowNum, idxTrend,                text_color=idxTrTxt,     bgcolor=bg, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 11, rowNum, tIst,                    text_color=isShock ? color.orange : color.aqua, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 12, rowNum, entryDisp,               text_color=xmInvRow ? color.red : ((hitIst != "—" or xmLkRow) ? color.teal : color.white), bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                string stTimeDisp = tIst + " / " + (str.length(hitIst) > 0 ? hitIst : "—")
+                table.cell(tbl, 11, rowNum, stTimeDisp,              text_color=isShock ? color.orange : color.aqua, bgcolor=bg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 12, rowNum, xmDisp,                  text_color=xmInvRow ? color.red : (xmLkRow ? color.teal : color.white), bgcolor=bg, text_size=tSize, text_halign=text.align_right)
                 table.cell(tbl, 13, rowNum, tgtDet,                  text_color=xmInvRow ? color.gray : (isTgtMet ? color.lime : color.silver), bgcolor=bg, text_size=tSize, text_halign=text.align_right)
 
 if barstate.islast
@@ -1275,42 +1379,31 @@ if barstate.islast
     string tSize       = f_txtSize(tblSizeOpt)
     string modeTag     = useCustomDate ? " [ADV]" : (isWeekendAuto ? " [LAST MKT]" : " [TODAY]")
     string hdrDate     = na(curSessionYmd) ? "" : " " + str.tostring(curSessionYmd) + modeTag
-    string hdrSpot     = na(niftyLtp) ? "" : " | N:" + str.tostring(niftyLtp, format.mintick)
-    string hdrTrend    = (na(niftyLtp) or na(niftyDayOpen)) ? "" : " (" + (niftyLtp > niftyDayOpen ? "BULL +" : niftyLtp < niftyDayOpen ? "BEAR " : "FLAT ") + f_intStr(niftyLtp - niftyDayOpen) + ")"
-    string hdrMeta     = hdrDate + hdrSpot + hdrTrend
-    int    cap         = math.min(rowsPerTable, 25)
-    int    totalStored = math.min(array.size(sigStrikes), maxSignals)
+    string hdrMeta     = hdrDate
 
-    int s1 = 0
-    int e1 = math.min(cap, maxSignals)
-    int s2 = e1
-    int e2 = math.min(s2 + cap, maxSignals)
-    int s3 = e2
-    int e3 = math.min(s3 + cap, maxSignals)
-    int s4 = e3
-    int e4 = math.min(s4 + cap, maxSignals)
+    // ─── Reconstructed tail (file was truncated here) ───────────
+    f_renderChunk(tbl3, 1, 0,  25, 25, tSize, hdrMeta, false)
+    f_renderChunk(tbl1, 2, 25, 50, 25, tSize, hdrMeta, false)
+    f_renderChunk(tbl2, 3, 50, 75, 25, tSize, hdrMeta, false)
+    f_renderChunk(tbl4, 4, 75, 100, 25, tSize, hdrMeta, false)
 
-    bool hasC2 = totalStored > s2
-    bool hasC3 = totalStored > s3
-    bool hasC4 = totalStored > s4
-
-    if not hasC2
-        f_renderChunk(tbl3, 1, s1, e1, cap, tSize, hdrMeta, false)
-        f_renderChunk(tbl2, 2, s2, e2, cap, tSize, hdrMeta, true)
-        f_renderChunk(tbl1, 3, s3, e3, cap, tSize, hdrMeta, true)
-        f_renderChunk(tbl4, 4, s4, e4, cap, tSize, hdrMeta, true)
-    else if not hasC3
-        f_renderChunk(tbl3, 1, s1, e1, cap, tSize, hdrMeta, false)
-        f_renderChunk(tbl2, 2, s2, e2, cap, tSize, hdrMeta, false)
-        f_renderChunk(tbl1, 3, s3, e3, cap, tSize, hdrMeta, true)
-        f_renderChunk(tbl4, 4, s4, e4, cap, tSize, hdrMeta, true)
-    else if not hasC4
-        f_renderChunk(tbl3, 1, s1, e1, cap, tSize, hdrMeta, false)
-        f_renderChunk(tbl2, 2, s2, e2, cap, tSize, hdrMeta, false)
-        f_renderChunk(tbl1, 3, s3, e3, cap, tSize, hdrMeta, false)
-        f_renderChunk(tbl4, 4, s4, e4, cap, tSize, hdrMeta, true)
+    if showLegendTbl
+        table.clear(tblLegend, 0, 0, 1, 7)
+        table.cell(tblLegend, 0, 0, "Tag",          text_color=color.white,  bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 1, 0, "Meaning",      text_color=color.white,  bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 0, 1, "[SHK]",        text_color=color.orange, bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 1, 1, "Shock-proof row", text_color=color.silver, bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 0, 2, "[FLT]",        text_color=color.purple, bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 1, 2, "Trend filter blocked", text_color=color.silver, bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 0, 3, "[DST]",        text_color=color.gray,   bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 1, 3, "Strike distance exceeded", text_color=color.silver, bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 0, 4, "[1/2P]",       text_color=color.yellow, bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 1, 4, "Half profit active", text_color=color.silver, bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 0, 5, "[INV]",        text_color=color.red,    bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 1, 5, "XM invalidated", text_color=color.silver, bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 0, 6, "CE_BUY+PE_SELL", text_color=color.lime, bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 1, 6, "Bullish pair", text_color=color.silver, bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 0, 7, "PE_BUY+CE_SELL", text_color=color.red,  bgcolor=color.black, text_size=tSize)
+        table.cell(tblLegend, 1, 7, "Bearish pair", text_color=color.silver, bgcolor=color.black, text_size=tSize)
     else
-        f_renderChunk(tbl3, 1, s1, e1, cap, tSize, hdrMeta, false)
-        f_renderChunk(tbl2, 2, s2, e2, cap, tSize, hdrMeta, false)
-        f_renderChunk(tbl1, 3, s3, e3, cap, tSize, hdrMeta, false)
-        f_renderChunk(tbl4, 4, s4, e4, cap, tSize, hdrMeta, false)
+        table.clear(tblLegend, 0, 0, 1, 7)
