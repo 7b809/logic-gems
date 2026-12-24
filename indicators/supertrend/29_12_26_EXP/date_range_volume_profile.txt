@@ -1,0 +1,173 @@
+//@version=6
+// Date Range Volume Profile with Value Area and POC levels
+// Computes volume bins, Value Area High/Low, and Point of Control from a single anchor date/time to the latest bar
+indicator("Date Range Volume Profile [ChronoFlow]", shorttitle="DRVP [ChronoFlow]", overlay=true, max_boxes_count=500, max_lines_count=20, max_labels_count=25)
+
+g1 = "Profile"
+anchor_ts = input.time(timestamp("2026-12-01 00:00"), "Anchor Date & Time", group=g1)
+n_rows    = input.int (24,                           "Rows",               minval=10, maxval=100, group=g1)
+va_pct    = input.float(70.0,                        "Value Area %",       minval=50, maxval=95,  step=5, group=g1)
+accurate  = input.bool(true,                         "Accurate distribution (spread volume across bar range)", group=g1)
+
+g2 = "Display"
+show_hist  = input.bool(true, "Right Histogram",        group=g2)
+show_zone  = input.bool(true, "Value Area Zone",        group=g2)
+show_pocbd = input.bool(true, "POC Band",               group=g2)
+show_hl    = input.bool(true, "Range H/L",              group=g2)
+show_info  = input.bool(true, "Range & Last Col Label", group=g2)
+hist_w     = input.int (40,   "Histogram Width (bars)", minval=5,  maxval=150, group=g2)
+ext_r      = input.int (60,   "Extend Right (bars)",    minval=10, maxval=300, group=g2)
+
+g3 = "Colors"
+c_poc    = input.color(color.new(#F5C518, 0),  "POC line",         group=g3)
+c_vah    = input.color(color.new(#00E676, 0),  "VAH line",         group=g3)
+c_val    = input.color(color.new(#FF5252, 0),  "VAL line",         group=g3)
+c_va     = input.color(color.new(#00BCD4, 55), "Histogram VA",     group=g3)
+c_nva    = input.color(color.new(#607D8B, 80), "Histogram non-VA", group=g3)
+c_poc_bg = input.color(color.new(#F5C518, 35), "Histogram POC row",group=g3)
+c_zone   = input.color(color.new(#00BCD4, 88), "VA zone fill",     group=g3)
+c_pocbd  = input.color(color.new(#F5C518, 80), "POC band fill",    group=g3)
+c_hl     = input.color(color.new(#787B86, 60), "Range H/L",        group=g3)
+c_info   = input.color(color.new(#1E222D, 10), "Info label bg",    group=g3)
+
+max_bars_back(time, 500)
+max_bars_back(high, 500)
+max_bars_back(low, 500)
+max_bars_back(close, 500)
+max_bars_back(volume, 500)
+
+var array<box>   _bx = array.new<box>()
+var array<line>  _ln = array.new<line>()
+var array<label> _lb = array.new<label>()
+
+if barstate.islast
+    for b in _bx
+        box.delete(b)
+    array.clear(_bx)
+    for l in _ln
+        line.delete(l)
+    array.clear(_ln)
+    for lab in _lb
+        label.delete(lab)
+    array.clear(_lb)
+
+    int scan_limit = math.min(bar_index + 1, 500)
+    array<int> offsets = array.new<int>()
+    for i = 0 to scan_limit - 1
+        if time[i] >= anchor_ts
+            array.push(offsets, i)
+
+    int match_cnt = array.size(offsets)
+
+    if match_cnt > 0
+        int newest_off = array.get(offsets, 0)
+        int oldest_off = array.get(offsets, match_cnt - 1)
+
+        int x1 = bar_index - oldest_off
+        int x2 = bar_index - newest_off + ext_r
+        int hs = bar_index - newest_off + 2
+
+        float rhi = high[oldest_off]
+        float rlo = low[oldest_off]
+        for k = 0 to match_cnt - 1
+            int off = array.get(offsets, k)
+            rhi := math.max(rhi, nz(high[off], rhi))
+            rlo := math.min(rlo, nz(low[off],  rlo))
+
+        float bsz = math.max((rhi - rlo) / n_rows, syminfo.mintick)
+
+        array<float> vb = array.new<float>(n_rows, 0.0)
+        float total_vol = 0.0
+        for k = 0 to match_cnt - 1
+            int   off = array.get(offsets, k)
+            float v   = nz(volume[off])
+            total_vol += v
+            if v > 0
+                float bh  = nz(high[off])
+                float bl  = nz(low[off])
+                float rng = bh - bl
+                if accurate and rng > 0
+                    for r = 0 to n_rows - 1
+                        float row_lo = rlo + r * bsz
+                        float row_hi = row_lo + bsz
+                        float ov     = math.min(bh, row_hi) - math.max(bl, row_lo)
+                        if ov > 0
+                            array.set(vb, r, array.get(vb, r) + v * (ov / rng))
+                else
+                    float tp  = (bh + bl + nz(close[off])) / 3.0
+                    int   idx = math.max(0, math.min(n_rows - 1, int(math.floor((tp - rlo) / bsz))))
+                    array.set(vb, idx, array.get(vb, idx) + v)
+
+        float mvol  = array.max(vb)
+        int   poc_i = array.indexof(vb, mvol)
+        float poc_p = rlo + (poc_i + 0.5) * bsz
+
+        float tgt = array.sum(vb) * (va_pct / 100.0)
+        float acc = mvol
+        int   ui  = poc_i
+        int   di  = poc_i
+        while acc < tgt
+            float uv = ui < n_rows - 1 ? array.get(vb, ui + 1) : 0.0
+            float dv = di > 0          ? array.get(vb, di - 1) : 0.0
+            if uv + dv == 0.0
+                break
+            if uv >= dv
+                ui  += 1
+                acc += uv
+            else
+                di  -= 1
+                acc += dv
+        float vah_p = rlo + (ui + 1) * bsz
+        float val_p = rlo + di * bsz
+
+        array.push(_bx, box.new(x1, rhi, bar_index - newest_off, rlo, bgcolor=color.new(color.white, 100), border_color=color.new(color.white, 85), border_width=1))
+
+        if show_zone
+            array.push(_bx, box.new(x1, vah_p, x2, val_p, bgcolor=c_zone, border_color=color.new(c_vah, 70), border_width=1))
+        if show_pocbd
+            array.push(_bx, box.new(x1, poc_p + bsz * 0.5, x2, poc_p - bsz * 0.5, bgcolor=c_pocbd, border_color=color.new(color.white, 100)))
+
+        if show_hist
+            for i = 0 to n_rows - 1
+                float blo_p = rlo + i * bsz
+                float bhi_p = blo_p + bsz
+                float bv    = array.get(vb, i)
+                int   bw    = mvol > 0 ? math.max(2, int(math.round(bv / mvol * hist_w))) : 2
+                color bgc   = i == poc_i         ? c_poc_bg :
+                              i >= di and i <= ui ? c_va     : c_nva
+                array.push(_bx, box.new(hs, bhi_p, hs + bw, blo_p, bgcolor=bgc, border_color=color.new(color.white, 92), border_width=1))
+
+        array.push(_ln, line.new(x1, poc_p, x2, poc_p, color=c_poc, width=3))
+        array.push(_ln, line.new(x1, vah_p, x2, vah_p, color=c_vah, width=1, style=line.style_dashed))
+        array.push(_ln, line.new(x1, val_p, x2, val_p, color=c_val, width=1, style=line.style_dashed))
+        if show_hl
+            array.push(_ln, line.new(x1, rhi, x2, rhi, color=c_hl, width=1, style=line.style_dotted))
+            array.push(_ln, line.new(x1, rlo, x2, rlo, color=c_hl, width=1, style=line.style_dotted))
+
+        array.push(_lb, label.new(x2, poc_p, "POC  " + str.tostring(poc_p, format.mintick), color=c_poc, textcolor=color.black, style=label.style_label_left, size=size.small))
+        array.push(_lb, label.new(x2, vah_p, "VAH  " + str.tostring(vah_p, format.mintick), color=c_vah, textcolor=color.black, style=label.style_label_left, size=size.small))
+        array.push(_lb, label.new(x2, val_p, "VAL  " + str.tostring(val_p, format.mintick), color=c_val, textcolor=color.black, style=label.style_label_left, size=size.small))
+        if show_hl
+            array.push(_lb, label.new(x2, rhi, "RNG H  " + str.tostring(rhi, format.mintick), color=c_hl, textcolor=color.white, style=label.style_label_left, size=size.tiny))
+            array.push(_lb, label.new(x2, rlo, "RNG L  " + str.tostring(rlo, format.mintick), color=c_hl, textcolor=color.white, style=label.style_label_left, size=size.tiny))
+
+        if show_info
+            int    start_bar_idx = bar_index - oldest_off
+            int    end_bar_idx   = bar_index - newest_off
+            string start_time    = str.format_time(time[oldest_off], "yyyy-MM-dd HH:mm", syminfo.timezone)
+            string end_time      = str.format_time(time[newest_off], "yyyy-MM-dd HH:mm", syminfo.timezone)
+
+            int    last_bin_idx = n_rows - 1
+            float  last_bin_lo  = rlo + last_bin_idx * bsz
+            float  last_bin_hi  = last_bin_lo + bsz
+            float  last_bin_vol = array.get(vb, last_bin_idx)
+
+            float  last_bar_vol = nz(volume[newest_off])
+            string info_text    =
+                 "Range Created: " + start_time + " (Bar #" + str.tostring(start_bar_idx) + ")\n" +
+                 "Latest Bar:    " + end_time   + " (Bar #" + str.tostring(end_bar_idx) + ")\n" +
+                 "Bars / Total Vol: " + str.tostring(match_cnt) + " / " + str.tostring(total_vol, format.volume) + "\n" +
+                 "Last Bar Vol / Close: " + str.tostring(last_bar_vol, format.volume) + " / " + str.tostring(close[newest_off], format.mintick) + "\n" +
+                 "Top Bin (" + str.tostring(last_bin_lo, format.mintick) + "-" + str.tostring(last_bin_hi, format.mintick) + "): " + str.tostring(last_bin_vol, format.volume)
+
+            array.push(_lb, label.new(x1, rhi, info_text, color=c_info, textcolor=color.white, style=label.style_label_down, size=size.small, textalign=text.align_left))
