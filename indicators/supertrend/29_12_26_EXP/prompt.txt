@@ -1,0 +1,31 @@
+You are a quantitative options analyst. Analyze the attached/pasted NIFTY options buy signals and their paired CE/PE Volume Profile snapshots strictly with NO FUTURE BIAS (causal evaluation using only data available up to each signal's own `Latest Bar` timestamp—do not use subsequent bars or forward P&L).
+
+### 1. Timestamp & Data Integrity Audit
+- Verify whether each signal's `Time` matches `Latest Bar` on both CE and PE Volume Profile blocks, and confirm `Range Created` precedes `Latest Bar`.
+- Flag illiquid / stale-quote triggers (`Last Vol == 0` or negligible bar volume) and far-OTM/deep-ITM anomalies.
+- Estimate **Proxy Spot** at each signal timestamp using put-call parity approximation: `Strike + CE_Close - PE_Close`.
+
+### 2. Causal State-Machine Rules (Buy + Previous-Buy Exit Logic)
+Process signals strictly in chronological order while tracking a single active position (`active_pos`):
+1. **Liquidity Gate:** Require `Last Vol >= 50,000` (mark lower-volume signals as `Illiquid`). Illiquid signals cannot open a new position or force an exit on an active position.
+2. **Previous Buy Exit Check (at current bar only):**
+   - If flat: `None (Flat)`.
+   - If holding the **same side** (CE & CE, or PE & PE): output `HOLD #<id> <strike> <side>` (ignore illiquid same-side flips).
+   - If an **opposing-side** signal arrives:
+     - If opposing signal is illiquid: `HOLD #<id> <strike> <side> (Ignore illiquid flip)`.
+     - If opposing signal is liquid: exit immediately and compute proxy spot change since entry (`ΔSpot = current_spot - entry_spot`):
+       - Label `EXIT / TAKE #<id> <strike> <side>` if `ΔSpot` moved favorably (`> 0` for CE, `< 0` for PE).
+       - Label `EXIT #<id> <strike> <side>` if `ΔSpot` moved adversely.
+3. **New Buy Action (at current bar only):**
+   - If illiquid: `SKIP (Illiquid)`.
+   - If already holding the same side: `SKIP (Already long CE/PE)`.
+   - If flat and `Close > VAH`, or `In VA` with `Close >= POC * 0.99`: `ENTER`.
+   - If `In VA` and `Close < POC`: `WATCH (Below POC)` or `SKIP (Below POC)`.
+
+### 3. Required Output Format
+1. **Causal Buy + Previous-Buy Exit Validation Table** with these exact columns:
+   `# | Time (IST) | Signal | Close | Last Vol | Profile Pos. | POC Δ% | Proxy Spot | Previous Buy Exit Status | New Buy Action`
+   - `Profile Pos.` must be `Above VAH`, `Below VAL`, or `In VA`.
+   - `POC Δ%` = `((Close - POC) / POC) * 100`.
+2. **Validated Trade Lifecycle Summary:** Bullet each completed trade (`#Entry → Exit at #Exit`), stating proxy spot points captured or lost, and note any whipsaws or illiquid signals filtered out.
+3. **Recommended Hard Filters:** Briefly note any data-specific refinements (e.g., ATM/near-ATM strike cap, minimum volume threshold, or per-strike cooldown).

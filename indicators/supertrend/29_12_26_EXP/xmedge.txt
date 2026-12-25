@@ -1,0 +1,1614 @@
+//@version=5
+indicator("V2 - XM-TradeEdgePro-indicator", overlay=true, max_lines_count=500, max_labels_count=500, max_boxes_count=350, max_bars_back=2000)
+
+// ============================================================
+// VISUAL SETTINGS (PRO CHART DARK PALETTE DEFAULT)
+// ============================================================
+var g_visuals = "Visual Settings"
+themeMode = input.string("Dark", "Color Theme", options=["Dark","Light","Custom"], group=g_visuals, display=display.none)
+
+var color darkLongColor   = #089981
+var color darkShortColor  = #f23645
+var color darkTableText   = #d1d4dc
+var color darkTableBg     = #1e222d
+var color darkTableHeader = #2a2e39
+var color lightLongColor   = #2962ff
+var color lightShortColor  = #f23645
+var color lightTableText   = #131722
+var color lightTableBg     = #f0f3fa
+var color lightTableHeader = #e1e5ef
+
+var g_custom = "Custom Colors"
+customLongColor   = input.color(darkLongColor,   "Fast SMA & Long Signal", inline="custom1", group=g_custom, display=display.none)
+customShortColor  = input.color(darkShortColor,  "Slow SMA & Exit",        inline="custom1", group=g_custom, display=display.none)
+customTableText   = input.color(darkTableText,   "Table Text",             inline="custom2", group=g_custom, display=display.none)
+customTableBg     = input.color(darkTableBg,     "Table Background",       inline="custom2", group=g_custom, display=display.none)
+customTableHeader = input.color(darkTableHeader, "Header Background",      group=g_custom, display=display.none)
+
+// ============================================================
+// FIXED RANGE VOLUME PROFILE SETTINGS (DISABLED BY DEFAULT)
+// ============================================================
+var g_frvp = "FIXED RANGE VOLUME PROFILE SETTINGS"
+enableFixedRangeVP = input.bool(false, "Enable Fixed Range Volume Profile Visuals", group=g_frvp)
+
+getThemeColors() =>
+    color longC = switch themeMode
+        "Dark"  => darkLongColor
+        "Light" => lightLongColor
+        => customLongColor
+    color shortC = switch themeMode
+        "Dark"  => darkShortColor
+        "Light" => lightShortColor
+        => customShortColor
+    color textC = switch themeMode
+        "Dark"  => darkTableText
+        "Light" => lightTableText
+        => customTableText
+    color bgC = switch themeMode
+        "Dark"  => darkTableBg
+        "Light" => lightTableBg
+        => customTableBg
+    color headerC = switch themeMode
+        "Dark"  => darkTableHeader
+        "Light" => lightTableHeader
+        => customTableHeader
+    [longC, shortC, textC, bgC, headerC]
+
+[themeColorLong, themeColorShort, themeTextColor, themeBgColor, themeHeaderColor] = getThemeColors()
+
+// ============================================================
+// BUY AND SELL SIGNALS & LABEL DETAILS (IST + PRICE + TAG)
+// ============================================================
+showSignals          = input(true,  "Show signals",                  group="BUY AND SELL SIGNALS SETTINGS")
+strategy             = input.string("Normal","Strategy",["Normal"],  group="BUY AND SELL SIGNALS SETTINGS")
+sensitivity          = input.float(5,"Sensitivity",0.1,step=0.1,     group="BUY AND SELL SIGNALS SETTINGS")
+consSignalsFilter    = input(false, "Consolidation signals filter",  group="BUY AND SELL SIGNALS SETTINGS")
+StrongSignalsOnly    = input(false, "Strong signals only",           group="BUY AND SELL SIGNALS SETTINGS")
+highVolSignals       = input(false, "High volume signals only",      group="BUY AND SELL SIGNALS SETTINGS")
+
+enableDetailedLabels = input.bool(true,               "Enable Detailed Signal Labels (OFF = Short Format)", group="SIGNAL LABEL DETAILS (IST / PRICE / TAG)")
+showLabelPrice       = input.bool(true,               "Include Price in Signal Labels",        group="SIGNAL LABEL DETAILS (IST / PRICE / TAG)")
+showLabelIstTime     = input.bool(true,               "Include IST Timestamp in Signal Labels", group="SIGNAL LABEL DETAILS (IST / PRICE / TAG)")
+showLabelTag         = input.bool(true,               "Include Trade Tag in Signal Labels",    group="SIGNAL LABEL DETAILS (IST / PRICE / TAG)")
+includeSerialInTag   = input.bool(true,               "Include Main Signal # in Tag",        group="SIGNAL LABEL DETAILS (IST / PRICE / TAG)")
+maxTagLength         = input.int(39,                  "Max Tag Length (<40 chars)", minval=1, maxval=39, group="SIGNAL LABEL DETAILS (IST / PRICE / TAG)")
+labelTimeFormat      = input.string("12-Hour IST",     "Label IST Time Format", options=["24-Hour IST", "12-Hour IST"], group="SIGNAL LABEL DETAILS (IST / PRICE / TAG)")
+labelDetailScope     = input.string("All Signals",      "Label Metadata Scope", options=["All Signals", "Latest Signal Only"], group="SIGNAL LABEL DETAILS (IST / PRICE / TAG)")
+signalLabelSize      = input.string("Tiny",             "Signal Label Size", options=["Tiny", "Small", "Normal"], group="SIGNAL LABEL DETAILS (IST / PRICE / TAG)")
+
+// ============================================================
+// RISK MANAGEMENT (LATEST SIGNAL + PLOT LINES & LABELS TOGGLES)
+// ============================================================
+var g_risk = "RISK MANAGEMENT SETTINGS"
+slMode            = input.string("ATR + Swing Buffer", "Stop-Loss Mode",
+     options=["ATR + Swing Buffer", "ATR Band Only", "SuperTrend Anchored"], group=g_risk)
+slAtrLen          = input.int(14, "SL ATR Length", minval=1, group=g_risk)
+slAtrMult         = input.float(2.8, "SL ATR Multiplier", minval=0.1, step=0.1, group=g_risk)
+slSwingLookback   = input.int(8, "Swing Lookback Bars (for SL)", minval=1, group=g_risk)
+slSwingPadMult    = input.float(0.5, "Swing Extra ATR Pad", minval=0.0, step=0.1, group=g_risk)
+slStPadMult       = input.float(0.5, "SuperTrend Extra ATR Pad", minval=0.0, step=0.1, group=g_risk)
+slCloseConfirm    = input.bool(false, "Require Candle Close for SL Hit (Else Wick)", group=g_risk)
+tpUseFixedRisk    = input.bool(false, "Keep TP Targets on Base ATR Risk (vs Wider SL)", group=g_risk)
+tpBaseAtrMult     = input.float(2.2, "Base Risk ATR Mult (If Fixed TP Enabled)", minval=0.1, step=0.1, group=g_risk)
+
+var g_buyShift = "BUY SHIFT ENTRY TO SL SETTINGS (BUY ONLY)"
+shiftBuyEntryToSl   = input.bool(true,  "Move Buy Entry to Initial SL & Recalc (Buy Only)", group=g_buyShift)
+recalcSlAtrMult     = input.float(1.5, "Recalculated SL ATR Mult (Below Shifted Entry)", minval=0.1, step=0.1, group=g_buyShift)
+recalcUseBaseRisk   = input.bool(true,  "Use Base Risk Unit for Recalculated Targets", group=g_buyShift)
+sendBuyShiftWebhook = input.bool(true,  "Emit BUY_SHIFTED Webhook Alert (Buy Only)", group=g_buyShift)
+
+enableTrailingSL = input(false, "Enable trailing stop-loss",                       group=g_risk)
+usePercSL        = input(false, "% Trailing sl",      inline="2",                  group=g_risk)
+percTrailingSL   = input.float(1,"",0,step=0.1,       inline="2",                  group=g_risk)
+enableSwings     = input(false, "Enable Swing Highs & Lows",      inline="3",      group=g_risk)
+periodSwings     = input.int(10,"",2,                 inline="3",                  group=g_risk)
+enableTpSlAreas  = input(true,  "Enable take profit/stop-loss level display",      group=g_risk)
+showTpSlLines    = input.bool(true, "Show Entry / SL / TP Plot Lines (OFF = Labels Only)", group=g_risk)
+showPreviousPlotLines = input.bool(false, "Show Previous Trade Plot Lines (OFF = Latest Signal Only)", group=g_risk)
+useTP1           = input(true,  "",inline="4",                                     group=g_risk)
+multTP1          = input.float(1,"TP 1",0,inline="4",                              group=g_risk)
+useTP2           = input(true,  "",inline="5",                                     group=g_risk)
+multTP2          = input.float(2,"TP 2",0,inline="5",                              group=g_risk)
+useTP3           = input(true,  "",inline="6",                                     group=g_risk)
+multTP3          = input.float(3,"TP 3",0,inline="6",                              group=g_risk)
+tpLabels         = true
+tslLabels        = input(true, "Enable Trailing Stoploss", group=g_risk)
+showTpSlTagInfo  = input(true, "Show Tag & IST Time on Active TP/SL Labels", group=g_risk)
+
+keepClosedLines  = input.bool(true, "Keep Closed Trade TP/SL Lines (Date-wise)", group=g_risk)
+maxClosedTrades  = input.int(3, "Max Closed Trades Kept On Chart", minval=0, maxval=20, group=g_risk)
+
+// ============================================================
+// TREND CLOUD
+// ============================================================
+periodTrendCloud  = input.string("New","Trend cloud period",["Short term","Long term","New"],    group="TREND CLOUD SETTINGS")
+signalsTrendCloud = input(false, "Trend only signals",                                           group="TREND CLOUD SETTINGS")
+
+// ============================================================
+// EMA + ATR TREND SETTINGS
+// ============================================================
+showEMA      = input.bool(true, "Show EMA Trend", group="EMA SETTINGS")
+
+emaLength    = input.int(200, "EMA Length", minval=1, group="EMA SETTINGS")
+atrLength    = input.int(200, "ATR Length", minval=1, group="EMA SETTINGS")
+atrMult      = input.float(2.0, "ATR Multiplier", step=0.1, group="EMA SETTINGS")
+
+emaBullColor = input.color(#089981, "Bullish Color", group="EMA SETTINGS")
+emaBearColor = input.color(#f23645, "Bearish Color", group="EMA SETTINGS")
+
+emaWidth     = input.int(2, "EMA Width", minval=1, maxval=5, group="EMA SETTINGS")
+
+showFill     = input.bool(true, "Show EMA Fill", group="EMA SETTINGS")
+
+fillBull     = input.color(color.new(#089981, 88), "Bullish Fill", group="EMA SETTINGS")
+fillBear     = input.color(color.new(#f23645, 88), "Bearish Fill", group="EMA SETTINGS")
+
+// ============================================================
+// AUTO TRENDLINES
+// ============================================================
+enableAutoTrend  = input(false, "Enable Auto Trendlines",              group="AUTO TRENDLINES SETTINGS")
+srcTrendChannel  = input(close, "Trend channel source",                group="AUTO TRENDLINES SETTINGS")
+lenTrendChannel  = input.int(200,"Trend channel loopback",2,           group="AUTO TRENDLINES SETTINGS")
+trendLineColor   = input.color(#2962ff,"Trendline Color",              group="AUTO TRENDLINES SETTINGS")
+trendLineWidth   = input.int(2,"Trendline Width",minval=1,maxval=4,    group="AUTO TRENDLINES SETTINGS")
+
+// ============================================================
+// SUPPORT & RESISTANCE (Daily/Weekly/Monthly Zones)
+// ============================================================
+srDaily   = input.bool(false, "Daily",   group="SUPPORT AND RESISTANCE SETTINGS")
+srWeekly  = input.bool(false, "Weekly",  group="SUPPORT AND RESISTANCE SETTINGS")
+srMonthly = input.bool(false, "Monthly", group="SUPPORT AND RESISTANCE SETTINGS")
+
+// ============================================================
+// ORDER BLOCK
+// ============================================================
+box_ob         = input.bool(false,"Toggle Order Block",               group="ORDER BLOCK")
+box_hide_gray  = input.bool(false,"Hide gray boxes",                  group="ORDER BLOCK")
+bos_type       = input.string("High and Low","MSB trigger",["High and Low","Close and Open"], group="ORDER BLOCK")
+box_sv         = input.bool(true, "Plot demand boxes",                group="ORDER BLOCK")
+box_test_delay = input.int(3,"Delay to count test of demand box",1,   group="ORDER BLOCK")
+box_fill_delay = input.int(3,"Delay to count fill of demand box",1,   group="ORDER BLOCK")
+box_test_sv    = input.bool(true, "Dim tested demand boxes",          group="ORDER BLOCK")
+box_stop_sv    = input.bool(true, "Stop plotting filled demand boxes", group="ORDER BLOCK")
+
+// ============================================================
+// FIXED RANGE VOLUME PROFILE VISUAL PARAMETERS
+// ============================================================
+frvpLookback     = input.int(100, "Lookback Bars", minval=20, maxval=500, group=g_frvp)
+frvpRows         = input.int(24, "Rows", minval=10, maxval=100, group=g_frvp)
+frvpVaPct        = input.float(70.0, "Value Area %", minval=50, maxval=95, step=5, group=g_frvp)
+frvpAccurate     = input.bool(true, "Accurate distribution (spread volume across bar range)", group=g_frvp)
+frvpShowHist     = input.bool(true, "Right Histogram", group=g_frvp)
+frvpShowZone     = input.bool(true, "Value Area Zone", group=g_frvp)
+frvpShowPocBd    = input.bool(true, "POC Band", group=g_frvp)
+frvpShowHl       = input.bool(true, "Range H/L", group=g_frvp)
+frvpShowInfo     = input.bool(true, "Range & Last Col Label", group=g_frvp)
+frvpHistW        = input.int(40, "Histogram Width (bars)", minval=5, maxval=150, group=g_frvp)
+frvpExtR         = input.int(60, "Extend Right (bars)", minval=10, maxval=300, group=g_frvp)
+frvpPocCol       = input.color(color.new(#F5C518, 0), "POC line", group=g_frvp)
+frvpVahCol       = input.color(color.new(#00E676, 0), "VAH line", group=g_frvp)
+frvpValCol       = input.color(color.new(#FF5252, 0), "VAL line", group=g_frvp)
+frvpVaCol        = input.color(color.new(#00BCD4, 55), "Histogram VA", group=g_frvp)
+frvpNvaCol       = input.color(color.new(#607D8B, 80), "Histogram non-VA", group=g_frvp)
+frvpPocBgCol     = input.color(color.new(#F5C518, 35), "Histogram POC row", group=g_frvp)
+frvpZoneCol      = input.color(color.new(#00BCD4, 88), "VA zone fill", group=g_frvp)
+frvpPocBdCol     = input.color(color.new(#F5C518, 80), "POC band fill", group=g_frvp)
+frvpHlCol        = input.color(color.new(#787B86, 60), "Range H/L", group=g_frvp)
+frvpInfoCol      = input.color(color.new(#1E222D, 10), "Info label bg", group=g_frvp)
+
+// ============================================================
+// GAUSSIAN FILTER
+// ============================================================
+periodInput  = input.int(15,"Gaussian Length",  group="Gaussian Filter Settings")
+polesInput   = input.int(3, "Poles",minval=1,maxval=4, group="Gaussian Filter Settings")
+linreglen    = input.int(22,"Smoothing Length", group="Smoothing Settings")
+linregoffset = input.int(7, "Flatten Multiplier",group="Smoothing Settings")
+barcol       = input.bool(true, " Bar Color",        group="Appearance")
+green1       = input.color(#089981,"Bullish Color",  group="Appearance")
+red1         = input.color(#f23645,"Bearish Color",  group="Appearance")
+
+// ============================================================
+// TABLE SETTINGS
+// ============================================================
+var g_table = "Table Settings"
+showTable              = input.bool(true,  "Show Status Table",       group=g_table, display=display.none)
+empoweringMessageColor = input.color(#f5c451,"Empowering Message Color", group=g_table)
+tablePosition          = input.string("Middle Right","Table Position",
+     options=["Top Right","Top Left","Bottom Right","Bottom Left","Middle Right","Middle Left"],
+     group=g_table, display=display.none)
+tableTextSize          = input.string("Small","Table Text Size",
+     options=["Tiny","Small","Normal","Large"], group=g_table, display=display.none)
+
+// ============================================================
+// ALERT-WISE WEBHOOK SETTINGS (WITH NOTIFICATION & 3 VP FIELDS)
+// ============================================================
+var g_webhook = "Alert-Wise Webhook Settings"
+enableWebhook     = input.bool(true, "Enable Alert-Wise JSON Webhook", group=g_webhook)
+apiToken          = input.string("token here", "Webhook Secret / API Token", group=g_webhook)
+underlyingKey     = input.string("NSE_INDEX|Nifty 50", "Underlying Key", group=g_webhook)
+strategyTag       = input.string("NOVAG7_TV_OPT", "Fallback / Default Tag (<40)", group=g_webhook)
+useSignalLabelTag = input.bool(true, "Use Signal Label Tag for 'tag' Field", group=g_webhook)
+budgetMin         = input.float(100, "Budget Min", minval=0, step=1, group=g_webhook)
+budgetMax         = input.float(150, "Budget Max", minval=0, step=1, group=g_webhook)
+buyOptionType     = input.string("CE", "Buy / Strong Buy Option Type", options=["CE", "PE"], group=g_webhook)
+sellOptionType    = input.string("PE", "Sell / Strong Sell Option Type", options=["PE", "CE"], group=g_webhook)
+tradeLot          = input.int(1, "Lot Size", minval=1, step=1, group=g_webhook)
+executeOrder      = input.bool(true, "Execute Order (execute)", group=g_webhook)
+webhookTz         = input.string("Asia/Kolkata", "Label Timezone", group=g_webhook)
+alertFreqOpt      = input.string("Once Per Bar Close", "Alert Frequency",
+     options=["Once Per Bar Close", "Once Per Bar"], group=g_webhook)
+
+// ============================================================
+// ALERT SELECTIONS
+// ============================================================
+alert_1  = input.bool(true,  "BUY",         group="Alerts Selection")
+alert_2  = input.bool(true,  "SELL",        group="Alerts Selection")
+alert_sb = input.bool(true,  "STRONG BUY",  group="Alerts Selection")
+alert_ss = input.bool(true,  "STRONG SELL", group="Alerts Selection")
+alert_7  = input.bool(true,  "Stop loss",   group="Alerts Selection")
+alert_8  = input.bool(true,  "Target 1",    group="Alerts Selection")
+alert_9  = input.bool(true,  "Target 2",    group="Alerts Selection")
+alert_10 = input.bool(true,  "Target 3",    group="Alerts Selection")
+
+// ============================================================
+// TELEGRAM SETUP GUIDE TOGGLE (Manual TradingView Alert Reference)
+// ============================================================
+var g_tgGuide = "Telegram Setup Guide (Manual Alert)"
+showTelegramHelp = input.bool(false, "ⓘ Show Telegram Setup Guide", group=g_tgGuide)
+
+// ============================================================
+// HELPER FUNCTIONS
+// ============================================================
+myAtr(len) =>
+    tr   = ta.tr
+    atrv = 0.0
+    atrv := nz(atrv[1] + (tr - atrv[1]) / len, tr)
+
+calcSupertrend(src, factor, len) =>
+    atrVal    = ta.atr(len)
+    ub        = src + factor * atrVal
+    lb        = src - factor * atrVal
+    prevLb    = nz(lb[1])
+    prevUb    = nz(ub[1])
+    lb       := lb > prevLb or close[1] < prevLb ? lb : prevLb
+    ub       := ub < prevUb or close[1] > prevUb ? ub : prevUb
+    int   d   = na
+    float st  = na
+    prevSt    = st[1]
+    if prevSt == prevUb
+        d := close > ub ? 1 : -1
+    else
+        d := close < lb ? -1 : 1
+    st := d == 1 ? lb : d == -1 ? ub : na
+
+dchannel(len) =>
+    hh = ta.highest(len)
+    ll = ta.lowest(len)
+    t  = 0
+    t := close > hh[1] ? 1 : close < ll[1] ? -1 : nz(t[1])
+
+calcTrailingSL(buy, sell, factor, len, usePerc, perc) =>
+    atrVal    = myAtr(len)
+    ub        = high + (usePerc ? high*(perc/100) : factor*atrVal)
+    lb        = low  - (usePerc ? low *(perc/100) : factor*atrVal)
+    prevLb    = nz(lb[1])
+    prevUb    = nz(ub[1])
+    lb       := lb > prevLb or buy  ? lb : prevLb
+    ub       := ub < prevUb or sell ? ub : prevUb
+    int   d   = na
+    float stp = na
+    prevSt    = stp[1]
+    if prevSt == prevUb
+        d := buy  ?  1 : -1
+    else
+        d := sell ? -1 :  1
+    stp := d == 1 ? lb : d == -1 ? ub : na
+
+add_to_zz(zz, val, bi) =>
+    array.unshift(zz, bi)
+    array.unshift(zz, val)
+    if array.size(zz) > 12
+        array.pop(zz)
+
+update_zz(zz, val, bi, dir) =>
+    if array.size(zz) == 0
+        add_to_zz(zz, val, bi)
+    else
+        if dir==1 and val>array.get(zz,0) or dir==-1 and val<array.get(zz,0)
+            array.set(zz,0,val)
+            array.set(zz,1,bi)
+        0
+
+calcGaussianAlpha(_len, _ord) =>
+    freq = (2.0*math.pi)/_len
+    fb   = (1.0-math.cos(freq))/(math.pow(1.414,(2.0/_ord))-1.0)
+    -fb + math.sqrt(fb*fb + 2.0*fb)
+
+gaussianSmooth(dataIn, filterLevel, alpha) =>
+    var float rv = 0.0
+    oma  = 1.0-alpha
+    a2   = alpha*alpha
+    a3   = a2*alpha
+    a4   = a3*alpha
+    oma2 = oma*oma
+    oma3 = oma2*oma
+    oma4 = oma3*oma
+    if filterLevel == 1
+        rv := alpha*dataIn + oma*nz(rv[1])
+    else if filterLevel == 2
+        rv := a2*dataIn + 2.0*oma*nz(rv[1]) - oma2*nz(rv[2])
+    else if filterLevel == 3
+        rv := a3*dataIn + 3.0*oma*nz(rv[1]) - 3.0*oma2*nz(rv[2]) + oma3*nz(rv[3])
+    else if filterLevel == 4
+        rv := a4*dataIn + 4.0*oma*nz(rv[1]) - 6.0*oma2*nz(rv[2]) + 4.0*oma3*nz(rv[3]) - oma4*nz(rv[4])
+    rv
+
+pineSupertrend(src, factor, atrPeriod) =>
+    atrV  = ta.atr(atrPeriod)
+    ub    = src + factor*atrV
+    lb    = src - factor*atrV
+    prevL = nz(lb[1])
+    prevU = nz(ub[1])
+    lb   := lb>prevL or src[1]<prevL ? lb : prevL
+    ub   := ub<prevU or src[1]>prevU ? ub : prevU
+    int   _d = na
+    float st  = na
+    prevSt    = st[1]
+    if na(atrV[1])
+        _d := 1
+    else if prevSt == prevU
+        _d := src>ub ? -1 : 1
+    else
+        _d := src<lb ?  1 : -1
+    st := _d==-1 ? lb : ub
+    [st, _d]
+
+f_calcVpProfile(int lookback, int rows, float vaPct, bool accurate) =>
+    int lb = math.min(lookback, bar_index + 1)
+    float rhi = high
+    float rlo = low
+    for i = 1 to lb - 1
+        rhi := math.max(rhi, nz(high[i], rhi))
+        rlo := math.min(rlo, nz(low[i],  rlo))
+    float bsz = math.max((rhi - rlo) / rows, syminfo.mintick)
+
+    float[] vb = array.new_float(rows, 0.0)
+    float total_vol = 0.0
+    float raw_vol_sum = 0.0
+    for i = 0 to lb - 1
+        raw_vol_sum += nz(volume[i])
+
+    for i = 0 to lb - 1
+        float bh  = nz(high[i], close)
+        float bl  = nz(low[i],  close)
+        float rng = bh - bl
+        float v   = raw_vol_sum > 0 ? nz(volume[i]) : math.max(rng, syminfo.mintick)
+        total_vol += v
+        if v > 0
+            if accurate and rng > 0
+                for r = 0 to rows - 1
+                    float row_lo = rlo + r * bsz
+                    float row_hi = row_lo + bsz
+                    float ov     = math.min(bh, row_hi) - math.max(bl, row_lo)
+                    if ov > 0
+                        array.set(vb, r, array.get(vb, r) + v * (ov / rng))
+            else
+                float tp  = (bh + bl + nz(close[i])) / 3.0
+                int   idx = math.max(0, math.min(rows - 1, int(math.floor((tp - rlo) / bsz))))
+                array.set(vb, idx, array.get(vb, idx) + v)
+
+    float mvol  = array.max(vb)
+    int   poc_i = array.indexof(vb, mvol)
+    float poc_p = rlo + (poc_i + 0.5) * bsz
+
+    float tgt = array.sum(vb) * (vaPct / 100.0)
+    float acc = mvol
+    int   ui  = poc_i
+    int   di  = poc_i
+    while acc < tgt
+        float uv = ui < rows - 1 ? array.get(vb, ui + 1) : 0.0
+        float dv = di > 0        ? array.get(vb, di - 1) : 0.0
+        if uv + dv == 0.0
+            break
+        if uv >= dv
+            ui  += 1
+            acc += uv
+        else
+            di  -= 1
+            acc += dv
+
+    float vah_p = rlo + (ui + 1) * bsz
+    float val_p = rlo + di * bsz
+    [poc_p, vah_p, val_p, rhi, rlo, bsz, total_vol, poc_i, ui, di, lb]
+
+getTablePosition(pos) =>
+    switch pos
+        "Top Right"    => position.top_right
+        "Top Left"     => position.top_left
+        "Bottom Right" => position.bottom_right
+        "Bottom Left"  => position.bottom_left
+        "Middle Right" => position.middle_right
+        "Middle Left"  => position.middle_left
+        => position.top_right
+
+getTextSize(sz) =>
+    switch sz
+        "Tiny"   => size.tiny
+        "Small"  => size.small
+        "Normal" => size.normal
+        "Large"  => size.large
+        => size.tiny
+
+f_jsonNum(float val) =>
+    na(val) ? "null" : str.tostring(math.round_to_mintick(val))
+
+f_jsonStr(string raw) =>
+    string clean = str.replace_all(raw, "\\", "\\\\")
+    clean := str.replace_all(clean, "\"", "\\\"")
+    clean := str.replace_all(clean, "\n", "\\n")
+    "\"" + clean + "\""
+
+f_fmtIst24(int ts) =>
+    str.format_time(ts, "yyyy-MM-dd HH:mm:ss", webhookTz) + " IST"
+
+f_fmtIst12(int ts) =>
+    str.format_time(ts, "dd MMM, hh:mm:ss a", webhookTz) + " IST"
+
+f_fmtIstCompact(int ts) =>
+    str.format_time(ts, "yyMMdd_HHmm", webhookTz)
+
+f_getLabelIst(int ts) =>
+    labelTimeFormat == "12-Hour IST" ? f_fmtIst12(ts) : f_fmtIst24(ts)
+
+f_capTag(string rawTag) =>
+    int cap = math.max(1, math.min(maxTagLength, 39))
+    str.substring(rawTag, 0, math.min(str.length(rawTag), cap))
+
+f_buildTradeTag(int sigSeq, string sideStr, int ts) =>
+    string prefix = includeSerialInTag ? ("#" + str.tostring(sigSeq) + "_") : ""
+    string raw = prefix + syminfo.ticker + "_" + timeframe.period + "_" + sideStr + "_" + f_fmtIstCompact(ts)
+    f_capTag(raw)
+
+f_buildSignalLabel(string baseTitle, float px, string tagStr, string istStr, bool includeDetails,
+     float slVal, float tp1Val, float tp2Val, float tp3Val,
+     bool showTp1, bool showTp2, bool showTp3,
+     float pocVal, float vahVal, float valVal) =>
+    string txt = baseTitle
+    if not enableDetailedLabels
+        if showLabelPrice
+            txt := baseTitle + " @ " + str.tostring(math.round_to_mintick(px))
+    else
+        if includeDetails and showLabelPrice
+            txt += "\nPrice: " + str.tostring(math.round_to_mintick(px))
+        if includeDetails and showLabelIstTime
+            txt += "\nIST: " + istStr
+        if includeDetails and showLabelTag and str.length(tagStr) > 0
+            txt += "\nTag: " + tagStr
+        if includeDetails and not na(slVal)
+            txt += "\nSL: " + str.tostring(math.round_to_mintick(slVal))
+        if includeDetails and showTp1 and not na(tp1Val)
+            txt += "\nTP1: " + str.tostring(math.round_to_mintick(tp1Val))
+        if includeDetails and showTp2 and not na(tp2Val)
+            txt += "\nTP2: " + str.tostring(math.round_to_mintick(tp2Val))
+        if includeDetails and showTp3 and not na(tp3Val)
+            txt += "\nTP3: " + str.tostring(math.round_to_mintick(tp3Val))
+        if includeDetails and not na(pocVal)
+            txt += "\nPOC: " + str.tostring(math.round_to_mintick(pocVal))
+        if includeDetails and not na(vahVal)
+            txt += "\nVAH: " + str.tostring(math.round_to_mintick(vahVal))
+        if includeDetails and not na(valVal)
+            txt += "\nVAL: " + str.tostring(math.round_to_mintick(valVal))
+    txt
+
+f_formatEntryLabelText(float entryPx, bool isFilled, string fillIst12) =>
+    string pxStr = na(entryPx) ? "null" : str.tostring(math.round_to_mintick(entryPx))
+    string tsStr = str.length(fillIst12) > 0 ? fillIst12 : "null"
+    isFilled ? ("Entry : " + pxStr + " / " + tsStr) : "Entry : null / null"
+
+// ============================================================
+// CORE CALCULATIONS
+// ============================================================
+rsi     = ta.rsi(close, 14)
+ema150  = ta.ema(close, 150)
+ema250  = ta.ema(close, 250)
+hma55   = ta.hma(close, 55)
+[_, _, macd] = ta.macd(close, 12, 26, 9)
+
+supertrendVal = calcSupertrend(ohlc4, sensitivity, 10)
+maintrend     = dchannel(30)
+
+confBull = (ta.crossover(close,supertrendVal) or (ta.crossover(close,supertrendVal)[1] and maintrend[1]<0)) and
+     macd>0 and macd>macd[1] and ema150>ema250 and hma55>hma55[2] and maintrend>0
+confBear = (ta.crossunder(close,supertrendVal) or (ta.crossunder(close,supertrendVal)[1] and maintrend[1]>0)) and
+     macd<0 and macd<macd[1] and ema150<ema250 and hma55<hma55[2] and maintrend<0
+
+trendcloud = calcSupertrend(ohlc4, periodTrendCloud=="Long term" ? 7 : 4, 10)
+none       = close > 0
+[_, _, adx] = ta.dmi(14,14)
+consFilter   = adx > 20
+StrongFilter = ta.ema(close, 200)
+volFilter    = (ta.ema(volume,25)-ta.ema(volume,26))/ta.ema(volume,26) > 0
+trendFilter  = trendcloud
+
+bull = (strategy=="Normal" ? ta.crossover(close,supertrendVal) : confBull and not confBull[1]) and
+     strategy!="Trend scalper" and
+     (StrongSignalsOnly ? close>StrongFilter : none) and
+     (consSignalsFilter ? consFilter : none) and
+     (highVolSignals ? volFilter : none) and
+     (signalsTrendCloud ? (periodTrendCloud=="New" ? ema150>ema250 : close>trendFilter) : none)
+
+bear = (strategy=="Normal" ? ta.crossunder(close,supertrendVal) : confBear and not confBear[1]) and
+     strategy!="Trend scalper" and
+     (StrongSignalsOnly ? close<StrongFilter : none) and
+     (consSignalsFilter ? consFilter : none) and
+     (highVolSignals ? volFilter : none) and
+     (signalsTrendCloud ? (periodTrendCloud=="New" ? ema150<ema250 : close<trendFilter) : none)
+
+countBull = ta.barssince(bull)
+countBear = ta.barssince(bear)
+trigger   = nz(countBull,bar_index) < nz(countBear,bar_index) ? 1 : 0
+
+trailingStop = calcTrailingSL(bull, bear, slAtrMult, slAtrLen, usePercSL, percTrailingSL)
+
+// Swing ZigZag only when enabled
+float _ph2 = enableSwings and ta.highestbars(high, periodSwings)==0 ? high : na
+float _pl2 = enableSwings and ta.lowestbars(low,  periodSwings)==0  ? low  : na
+var   _dir = 0
+dir_  = not na(_pl2) and na(_ph2) ? -1 : _dir
+_dir := not na(_ph2) and na(_pl2) ?  1 : dir_
+dirChg = ta.change(_dir)
+var zz = array.new_float(0)
+var label zzLabel = label(na)
+
+if enableSwings
+    zzOld = array.copy(zz)
+    if not na(_ph2) or not na(_pl2)
+        if dirChg
+            add_to_zz(zz, _dir==1 ? _ph2 : _pl2, bar_index)
+        else
+            update_zz(zz, _dir==1 ? _ph2 : _pl2, bar_index, _dir)
+    if array.size(zz) > 12
+        if array.get(zz,0) != array.get(zzOld,0) or array.get(zz,1) != array.get(zzOld,1)
+            if array.get(zz,2) == array.get(zzOld,2) and array.get(zz,3) == array.get(zzOld,3)
+                label.delete(zzLabel)
+            zzLabel := label.new(math.round(array.get(zz,1)), array.get(zz,0),
+                 _dir==1 ? (array.get(zz,0)>array.get(zz,4) ? (array.get(zz,4)<array.get(zz,8)?"High":"HH") : "LH") :
+                           (array.get(zz,0)<array.get(zz,4) ? (array.get(zz,4)>array.get(zz,8)?"Low":"LL")  : "HL"),
+                 xloc.bar_index, yloc.price, color.new(color.white,100),
+                 _dir==1 ? label.style_label_down : label.style_label_up,
+                 _dir==1 ? #089981 : #f23645)
+
+// ============================================================
+// AUTO TRENDLINES
+// ============================================================
+a_wma   = enableAutoTrend ? ta.wma(srcTrendChannel, lenTrendChannel) : na
+b_sma   = enableAutoTrend ? ta.sma(srcTrendChannel, lenTrendChannel) : na
+A_end   = 4*b_sma - 3*a_wma
+B_start = 3*a_wma - 2*b_sma
+
+var line lr = na
+if enableAutoTrend
+    line.delete(lr)
+    lr := line.new(bar_index-lenTrendChannel+1, A_end, bar_index, B_start,
+         extend=extend.right, color=trendLineColor, width=trendLineWidth, style=line.style_solid)
+else
+    line.delete(lr)
+
+// ============================================================
+// ORDER BLOCK VARS
+// ============================================================
+var float[] pvh1_price = array.new_float(1000,na)
+var int[]   pvh1_time  = array.new_int(1000,na)
+var float[] pvl1_price = array.new_float(1000,na)
+var int[]   pvl1_time  = array.new_int(1000,na)
+var float[] pvh2_price = array.new_float(1000,na)
+var int[]   pvh2_time  = array.new_int(1000,na)
+var float[] pvl2_price = array.new_float(1000,na)
+var int[]   pvl2_time  = array.new_int(1000,na)
+var float   htcmrll_price = float(na)
+var int     htcmrll_time  = int(na)
+var float   ltcmrhh_price = float(na)
+var int     ltcmrhh_time  = int(na)
+var box[]   long_boxes  = array.new_box()
+var box[]   short_boxes = array.new_box()
+var float tmp0 = float(na)
+var float tmp1 = float(na)
+var float tmp2 = float(na)
+
+bool  pvh       = high<high[1] and high[1]>high[2]
+bool  pvl       = low>low[1]   and low[1]<low[2]
+int   pv1_time  = bar_index[1]
+float pv1_high  = high[1]
+float pv1_low   = low[1]
+float trig_high = bos_type=="High and Low" ? high : math.max(open,close)
+float trig_low  = bos_type=="High and Low" ? low  : math.min(open,close)
+
+var float _llv     = float(na)
+var float _hhv     = float(na)
+var float sell_tsl = float(na)
+var float buy_tsl  = float(na)
+
+if bear and tslLabels
+    _llv := low
+    _hhv := na
+else if low < nz(_llv[1], low)
+    _llv := low
+
+if bull and tslLabels
+    _hhv := high
+    _llv := na
+else if high > nz(_hhv[1], high)
+    _hhv := high
+
+// ============================================================
+// EMA + ATR TREND VISUAL (Computed before signal level routing)
+// ============================================================
+emaTrend = showEMA ? ta.ema(close, emaLength) : na
+atrTrend = showEMA ? ta.atr(atrLength) * atrMult : na
+
+var float atrBandTrend = na
+var int trendState = 0
+
+if showEMA
+    if na(atrBandTrend)
+        atrBandTrend := close > emaTrend ? emaTrend - atrTrend : emaTrend + atrTrend
+        trendState := close > emaTrend ? 1 : -1
+
+    if trendState == 1
+        atrBandTrend := emaTrend - atrTrend
+        if close < atrBandTrend
+            trendState := -1
+    else
+        atrBandTrend := emaTrend + atrTrend
+        if close > atrBandTrend
+            trendState := 1
+
+bullTrend = trendState == 1
+bearTrend = trendState == -1
+trendColorFinal = bullTrend ? emaBullColor : emaBearColor
+
+bool isStandardBuy = bull and not bullTrend
+bool isStrongBuy   = bull and bullTrend
+bool lastBullWasStandard = ta.valuewhen(bull, not bullTrend, 0)
+
+// ============================================================
+// VOLUME PROFILE LEVELS (3 CORE FIELDS: POC, VAH, VAL)
+// ============================================================
+[vpPoc, vpVah, vpVal, vpRhi, vpRlo, vpBsz, vpTotalVol, vpPocIdx, vpUi, vpDi, vpLb] =
+     f_calcVpProfile(frvpLookback, frvpRows, frvpVaPct, frvpAccurate)
+
+// ============================================================
+// IMPROVED TP / SL CALCULATION + BUY-ONLY SHIFT-TO-SL RECALCULATION
+// ============================================================
+atrSl     = ta.atr(slAtrLen)
+swingLow  = ta.lowest(low, slSwingLookback)
+swingHigh = ta.highest(high, slSwingLookback)
+
+float rawBullStop = switch slMode
+    "ATR Band Only"       => low - slAtrMult * atrSl
+    "SuperTrend Anchored" => math.min(low - slAtrMult * atrSl, nz(supertrendVal, low - slAtrMult * atrSl) - slStPadMult * atrSl)
+    => math.min(low - slAtrMult * atrSl, swingLow - slSwingPadMult * atrSl)
+
+float rawBearStop = switch slMode
+    "ATR Band Only"       => high + slAtrMult * atrSl
+    "SuperTrend Anchored" => math.max(high + slAtrMult * atrSl, nz(supertrendVal, high + slAtrMult * atrSl) + slStPadMult * atrSl)
+    => math.max(high + slAtrMult * atrSl, swingHigh + slSwingPadMult * atrSl)
+
+bool applyShiftOnBuyBar = shiftBuyEntryToSl and isStandardBuy
+float shiftedBuyEntry   = applyShiftOnBuyBar ? rawBullStop : close
+float recalcBuySl       = shiftedBuyEntry - recalcSlAtrMult * atrSl
+float baseRiskUnit      = tpUseFixedRisk ? (tpBaseAtrMult * atrSl) : math.max(math.abs(close - rawBullStop), syminfo.mintick)
+float recalcRiskUnit    = recalcUseBaseRisk ? baseRiskUnit : math.max(math.abs(shiftedBuyEntry - recalcBuySl), syminfo.mintick)
+
+float recalcBuyTp1 = shiftedBuyEntry + recalcRiskUnit * multTP1
+float recalcBuyTp2 = shiftedBuyEntry + recalcRiskUnit * multTP2
+float recalcBuyTp3 = shiftedBuyEntry + recalcRiskUnit * multTP3
+
+float standardBullTp1 = close + baseRiskUnit * multTP1
+float standardBullTp2 = close + baseRiskUnit * multTP2
+float standardBullTp3 = close + baseRiskUnit * multTP3
+
+float effectiveBullEntry = applyShiftOnBuyBar ? shiftedBuyEntry : close
+float effectiveBullStop  = applyShiftOnBuyBar ? recalcBuySl     : rawBullStop
+float effectiveBullTp1   = applyShiftOnBuyBar ? recalcBuyTp1    : standardBullTp1
+float effectiveBullTp2   = applyShiftOnBuyBar ? recalcBuyTp2    : standardBullTp2
+float effectiveBullTp3   = applyShiftOnBuyBar ? recalcBuyTp3    : standardBullTp3
+
+bool useBuyShiftActive = shiftBuyEntryToSl and (trigger == 1) and nz(lastBullWasStandard, false)
+
+atrBand   = usePercSL ? (trigger==1 ? low : high)*(percTrailingSL/100) : atrSl * slAtrMult
+atrStop   = trigger == 1 ? effectiveBullStop : rawBearStop
+
+lastTrade(src) => ta.valuewhen(bull or bear, src, 0)
+entry_y   = trigger == 1 ? lastTrade(effectiveBullEntry) : lastTrade(close)
+stop_y    = lastTrade(atrStop)
+
+float riskUnit = useBuyShiftActive ? recalcRiskUnit : (tpUseFixedRisk ? (tpBaseAtrMult * atrSl) : math.abs(lastTrade(close) - lastTrade(rawBullStop)))
+int   riskDir  = trigger == 1 ? 1 : -1
+
+tp1_y     = trigger == 1 ? lastTrade(effectiveBullTp1) : (entry_y + riskDir * riskUnit * multTP1)
+tp2_y     = trigger == 1 ? lastTrade(effectiveBullTp2) : (entry_y + riskDir * riskUnit * multTP2)
+tp3_y     = trigger == 1 ? lastTrade(effectiveBullTp3) : (entry_y + riskDir * riskUnit * multTP3)
+sell_tsl  := nz(_llv) + atrBand
+buy_tsl   := nz(_hhv) - atrBand
+activeTsl = trigger == 1 ? buy_tsl : sell_tsl
+
+// ============================================================
+// PERSISTENT TRADE STATE (WITH MAIN SIGNAL SERIAL NUMBER)
+// ============================================================
+var int    mainSignalSeq  = 0
+var int    activeSignalNo = 0
+var string activeTradeId  = ""
+var string activeSide     = ""
+var string entryTimeIst24 = ""
+var string entryTimeIst12 = ""
+var bool   tradeOpen      = false
+var bool   tp1Sent        = false
+var bool   tp2Sent        = false
+var bool   tp3Sent        = false
+var bool   slSent         = false
+
+if bull
+    mainSignalSeq  += 1
+    activeSignalNo := mainSignalSeq
+    activeSide     := "LONG"
+    activeTradeId  := f_buildTradeTag(activeSignalNo, activeSide, time)
+    entryTimeIst24 := f_fmtIst24(time)
+    entryTimeIst12 := f_fmtIst12(time)
+    tradeOpen      := true
+    tp1Sent        := false
+    tp2Sent        := false
+    tp3Sent        := false
+    slSent         := false
+else if bear
+    mainSignalSeq  += 1
+    activeSignalNo := mainSignalSeq
+    activeSide     := "SHORT"
+    activeTradeId  := f_buildTradeTag(activeSignalNo, activeSide, time)
+    entryTimeIst24 := f_fmtIst24(time)
+    entryTimeIst12 := f_fmtIst12(time)
+    tradeOpen      := true
+    tp1Sent        := false
+    tp2Sent        := false
+    tp3Sent        := false
+    slSent         := false
+
+// ============================================================
+// BUY/SELL LABELS (WITH IST TIMESTAMP, PRICE, TAG, SL, TP & VP)
+// ============================================================
+buyLabelText  = isStrongBuy ? "Strong Buy" : "Buy"
+sellLabelText = bearTrend ? "Strong Sell" : "Sell"
+lblSz         = getTextSize(signalLabelSize)
+sigIstStr     = f_getLabelIst(time)
+
+bool lblShowTp1 = useTP1 and multTP1 != 0
+bool lblShowTp2 = useTP2 and multTP2 != 0
+bool lblShowTp3 = useTP3 and multTP3 != 0
+
+var label lastSigLabel = na
+
+if showSignals and bull
+    bool isLatestBar = barstate.islast or (labelDetailScope == "All Signals")
+    bool includeDet  = labelDetailScope == "All Signals" or barstate.islast
+    if labelDetailScope == "Latest Signal Only" and not na(lastSigLabel)
+        label.delete(lastSigLabel)
+    if isLatestBar
+        string buyLblTitle = applyShiftOnBuyBar ? (buyLabelText + " [Shift->SL]") : buyLabelText
+        lastSigLabel := label.new(bar_index, low,
+             f_buildSignalLabel(buyLblTitle, effectiveBullEntry, activeTradeId, sigIstStr, includeDet,
+                 effectiveBullStop, effectiveBullTp1, effectiveBullTp2, effectiveBullTp3, lblShowTp1, lblShowTp2, lblShowTp3,
+                 vpPoc, vpVah, vpVal),
+             xloc.bar_index, yloc.belowbar,
+             #089981, label.style_label_up, color.rgb(255,255,255), lblSz)
+
+if showSignals and bear
+    bool isLatestBar = barstate.islast or (labelDetailScope == "All Signals")
+    bool includeDet  = labelDetailScope == "All Signals" or barstate.islast
+    if labelDetailScope == "Latest Signal Only" and not na(lastSigLabel)
+        label.delete(lastSigLabel)
+    if isLatestBar
+        lastSigLabel := label.new(bar_index, high,
+             f_buildSignalLabel(sellLabelText, close, activeTradeId, sigIstStr, includeDet,
+                 rawBearStop, tp1_y, tp2_y, tp3_y, lblShowTp1, lblShowTp2, lblShowTp3,
+                 vpPoc, vpVah, vpVal),
+             xloc.bar_index, yloc.abovebar,
+             #f23645, label.style_label_down, color.rgb(255,255,255), lblSz)
+
+// ============================================================
+// TP LABELS (RSI based)
+// ============================================================
+tpLabelsF(tp) =>
+    tp1B = ta.crossover(rsi,70),  tp2B = ta.crossover(rsi,75),  tp3B = ta.crossover(rsi,80)
+    tp1R = ta.crossunder(rsi,30), tp2R = ta.crossunder(rsi,25), tp3R = ta.crossunder(rsi,20)
+    tp1B := tp1B and (nz(ta.barssince(tp1B)[1],9999)>countBull)
+    tp2B := tp2B and (ta.barssince(tp1B)[1]<=countBull)
+    tp2B := tp2B and (nz(ta.barssince(tp2B)[1],9999)>countBull)
+    tp3B := tp3B and (ta.barssince(tp2B)[1]<=countBull)
+    tp3B := tp3B and (nz(ta.barssince(tp3B)[1],9999)>countBull)
+    tp1R := tp1R and (nz(ta.barssince(tp1R)[1],9999)>countBear)
+    tp2R := tp2R and (ta.barssince(tp1R)[1]<=countBear)
+    tp2R := tp2R and (nz(ta.barssince(tp2R)[1],9999)>countBear)
+    tp3R := tp3R and (ta.barssince(tp2R)[1]<=countBear)
+    tp3R := tp3R and (nz(ta.barssince(tp3R)[1],9999)>countBear)
+    if strategy!="Trend scalper" and tpLabels
+        trigger==1 ? (tp==1?tp1B:tp==2?tp2B:tp3B) : (tp==1?tp1R:tp==2?tp2R:tp3R)
+
+// ============================================================
+// ORDER BLOCKS
+// ============================================================
+if box_ob and barstate.isconfirmed
+    if pvh
+        array.pop(pvh1_price), array.pop(pvh1_time)
+        array.unshift(pvh1_price,pv1_high), array.unshift(pvh1_time,pv1_time)
+        if array.size(pvh1_price)>2
+            tmp0 := array.get(pvh1_price,0)
+            tmp1 := array.get(pvh1_price,1)
+            tmp2 := array.get(pvh1_price,2)
+            if tmp0 > tmp1
+                for i = 0 to array.size(pvl1_time)-1 by 1
+                    tlt = array.get(pvl1_time,i)
+                    if tlt < array.get(pvh1_time,0)
+                        ltcmrhh_price := array.get(pvl1_price,i)
+                        ltcmrhh_time  := tlt
+                        break
+            if tmp0<tmp1 and tmp1>tmp2
+                array.pop(pvh2_price), array.pop(pvh2_time)
+                array.unshift(pvh2_price,tmp1)
+                array.unshift(pvh2_time,array.get(pvh1_time,1))
+    if pvl
+        array.pop(pvl1_price), array.pop(pvl1_time)
+        array.unshift(pvl1_price,pv1_low), array.unshift(pvl1_time,pv1_time)
+        if array.size(pvl1_price)>2
+            tmp0 := array.get(pvl1_price,0)
+            tmp1 := array.get(pvl1_price,1)
+            tmp2 := array.get(pvl1_price,2)
+            if tmp0 < tmp1
+                for i = 0 to array.size(pvh1_time)-1 by 1
+                    tht = array.get(pvh1_time,i)
+                    if tht < array.get(pvl1_time,0)
+                        htcmrll_price := array.get(pvh1_price,i)
+                        htcmrll_time  := tht
+                        break
+            if tmp0>tmp1 and tmp1<tmp2
+                array.pop(pvl2_price), array.pop(pvl2_time)
+                array.unshift(pvl2_price,tmp1)
+                array.unshift(pvl2_time,array.get(pvl1_time,1))
+    if trig_high > htcmrll_price
+        if box_sv
+            lb2 = box.new(left=array.get(pvl1_time,0),
+                 top=math.min(high[bar_index-array.get(pvl1_time,0)],high[bar_index-array.get(pvl1_time,0)+1]),
+                 right=bar_index, bottom=array.get(pvl1_price,0),
+                 bgcolor=color.rgb(8,153,129,85),border_color=color.rgb(8,153,129,85),extend=extend.right)
+            if array.size(long_boxes)>=25
+                box.delete(array.shift(long_boxes))
+            array.push(long_boxes,lb2)
+        htcmrll_price := na
+    if trig_low < ltcmrhh_price
+        if box_sv
+            sb2 = box.new(left=array.get(pvh1_time,0), top=array.get(pvh1_price,0),
+                 right=bar_index,
+                 bottom=math.max(low[bar_index-array.get(pvh1_time,0)],low[bar_index-array.get(pvh1_time,0)+1]),
+                 bgcolor=color.rgb(242,54,69,85),border_color=color.rgb(242,54,69,85),extend=extend.right)
+            if array.size(short_boxes)>=25
+                box.delete(array.shift(short_boxes))
+            array.push(short_boxes,sb2)
+        ltcmrhh_price := na
+    if array.size(short_boxes)>0
+        for i = array.size(short_boxes)-1 to 0 by 1
+            tbox = array.get(short_boxes,i)
+            btop = box.get_top(tbox)
+            bbot = box.get_bottom(tbox)
+            if trig_high>bbot and box.get_left(tbox)+box_test_delay<bar_index and box_test_sv
+                if box_hide_gray
+                    box.set_bgcolor(tbox,#00000000), box.set_border_color(tbox,#00000000)
+                else
+                    box.set_bgcolor(tbox,color.rgb(120,123,134,85)), box.set_border_color(tbox,color.rgb(120,123,134,85))
+            if trig_high>btop and box.get_left(tbox)+box_fill_delay<bar_index
+                if box_stop_sv
+                    box.set_right(tbox,bar_index), box.set_extend(tbox,extend.none)
+                    array.remove(short_boxes,i)
+    if array.size(long_boxes)>0
+        for i = array.size(long_boxes)-1 to 0 by 1
+            lbox = array.get(long_boxes,i)
+            ltop = box.get_top(lbox)
+            lbot = box.get_bottom(lbox)
+            if trig_low<ltop and box.get_left(lbox)+box_test_delay<bar_index and box_test_sv
+                if box_hide_gray
+                    box.set_bgcolor(lbox,#00000000), box.set_border_color(lbox,#00000000)
+                else
+                    box.set_bgcolor(lbox,color.rgb(120,123,134,85)), box.set_border_color(lbox,color.rgb(120,123,134,85))
+            if trig_low<lbot and box.get_left(lbox)+box_fill_delay<bar_index
+                if box_stop_sv
+                    box.set_right(lbox,bar_index), box.set_extend(lbox,extend.none)
+                    array.remove(long_boxes,i)
+
+// ============================================================
+// FIXED RANGE VOLUME PROFILE VISUALS (Optional - Disabled by Default)
+// ============================================================
+var box[]   _frvp_bx = array.new_box()
+var line[]  _frvp_ln = array.new_line()
+var label[] _frvp_lb = array.new_label()
+
+f_clearFrvp() =>
+    if array.size(_frvp_bx) > 0
+        for i = 0 to array.size(_frvp_bx) - 1
+            box.delete(array.get(_frvp_bx, i))
+        array.clear(_frvp_bx)
+    if array.size(_frvp_ln) > 0
+        for i = 0 to array.size(_frvp_ln) - 1
+            line.delete(array.get(_frvp_ln, i))
+        array.clear(_frvp_ln)
+    if array.size(_frvp_lb) > 0
+        for i = 0 to array.size(_frvp_lb) - 1
+            label.delete(array.get(_frvp_lb, i))
+        array.clear(_frvp_lb)
+
+if barstate.islast
+    f_clearFrvp()
+
+    if enableFixedRangeVP
+        int lb = vpLb
+        float rhi = vpRhi
+        float rlo = vpRlo
+        float bsz = vpBsz
+        float poc_p = vpPoc
+        float vah_p = vpVah
+        float val_p = vpVal
+        float total_vol = vpTotalVol
+        int poc_i = vpPocIdx
+        int ui = vpUi
+        int di = vpDi
+
+        float[] vb = array.new_float(frvpRows, 0.0)
+        float raw_vol_sum = 0.0
+        for i = 0 to lb - 1
+            raw_vol_sum += nz(volume[i])
+        for i = 0 to lb - 1
+            float bh  = nz(high[i], close)
+            float bl  = nz(low[i],  close)
+            float rng = bh - bl
+            float v   = raw_vol_sum > 0 ? nz(volume[i]) : math.max(rng, syminfo.mintick)
+            if v > 0
+                if frvpAccurate and rng > 0
+                    for r = 0 to frvpRows - 1
+                        float row_lo = rlo + r * bsz
+                        float row_hi = row_lo + bsz
+                        float ov     = math.min(bh, row_hi) - math.max(bl, row_lo)
+                        if ov > 0
+                            array.set(vb, r, array.get(vb, r) + v * (ov / rng))
+                else
+                    float tp  = (bh + bl + nz(close[i])) / 3.0
+                    int   idx = math.max(0, math.min(frvpRows - 1, int(math.floor((tp - rlo) / bsz))))
+                    array.set(vb, idx, array.get(vb, idx) + v)
+
+        float mvol = array.max(vb)
+
+        int x1 = bar_index - lb + 1
+        int x2 = bar_index + frvpExtR
+        int hs = bar_index + 2
+
+        array.push(_frvp_bx, box.new(x1, rhi, bar_index, rlo, bgcolor=color.new(color.white, 100), border_color=color.new(color.white, 85), border_width=1))
+
+        if frvpShowZone
+            array.push(_frvp_bx, box.new(x1, vah_p, x2, val_p, bgcolor=frvpZoneCol, border_color=color.new(frvpVahCol, 70), border_width=1))
+        if frvpShowPocBd
+            array.push(_frvp_bx, box.new(x1, poc_p + bsz * 0.5, x2, poc_p - bsz * 0.5, bgcolor=frvpPocBdCol, border_color=color.new(color.white, 100)))
+
+        if frvpShowHist
+            for i = 0 to frvpRows - 1
+                float blo_p = rlo + i * bsz
+                float bhi_p = blo_p + bsz
+                float bv    = array.get(vb, i)
+                int   bw    = mvol > 0 ? math.max(2, int(math.round(bv / mvol * frvpHistW))) : 2
+                color bgc   = i == poc_i         ? frvpPocBgCol :
+                              i >= di and i <= ui ? frvpVaCol    : frvpNvaCol
+                array.push(_frvp_bx, box.new(hs, bhi_p, hs + bw, blo_p, bgcolor=bgc, border_color=color.new(color.white, 92), border_width=1))
+
+        array.push(_frvp_ln, line.new(x1, poc_p, x2, poc_p, color=frvpPocCol, width=3))
+        array.push(_frvp_ln, line.new(x1, vah_p, x2, vah_p, color=frvpVahCol, width=1, style=line.style_dashed))
+        array.push(_frvp_ln, line.new(x1, val_p, x2, val_p, color=frvpValCol, width=1, style=line.style_dashed))
+        if frvpShowHl
+            array.push(_frvp_ln, line.new(x1, rhi, x2, rhi, color=frvpHlCol, width=1, style=line.style_dotted))
+            array.push(_frvp_ln, line.new(x1, rlo, x2, rlo, color=frvpHlCol, width=1, style=line.style_dotted))
+
+        array.push(_frvp_lb, label.new(x2, poc_p, "POC  " + str.tostring(poc_p, format.mintick), color=frvpPocCol, textcolor=color.black, style=label.style_label_left, size=size.small))
+        array.push(_frvp_lb, label.new(x2, vah_p, "VAH  " + str.tostring(vah_p, format.mintick), color=frvpVahCol, textcolor=color.black, style=label.style_label_left, size=size.small))
+        array.push(_frvp_lb, label.new(x2, val_p, "VAL  " + str.tostring(val_p, format.mintick), color=frvpValCol, textcolor=color.black, style=label.style_label_left, size=size.small))
+        if frvpShowHl
+            array.push(_frvp_lb, label.new(x2, rhi, "RNG H  " + str.tostring(rhi, format.mintick), color=frvpHlCol, textcolor=color.white, style=label.style_label_left, size=size.tiny))
+            array.push(_frvp_lb, label.new(x2, rlo, "RNG L  " + str.tostring(rlo, format.mintick), color=frvpHlCol, textcolor=color.white, style=label.style_label_left, size=size.tiny))
+
+        if frvpShowInfo
+            int    start_idx  = bar_index - lb + 1
+            string start_time = str.format_time(time[lb - 1], "yyyy-MM-dd HH:mm", webhookTz)
+            string end_time   = str.format_time(time,           "yyyy-MM-dd HH:mm", webhookTz)
+
+            int    last_bin_idx = frvpRows - 1
+            float  last_bin_lo  = rlo + last_bin_idx * bsz
+            float  last_bin_hi  = last_bin_lo + bsz
+            float  last_bin_vol = array.get(vb, last_bin_idx)
+            float  last_bar_vol = nz(volume)
+
+            string info_text =
+                 "Range Created: " + start_time + " (Bar #" + str.tostring(start_idx) + ")\n" +
+                 "Latest Bar:    " + end_time   + " (Bar #" + str.tostring(bar_index) + ")\n" +
+                 "Bars / Total Vol: " + str.tostring(lb) + " / " + str.tostring(total_vol, format.volume) + "\n" +
+                 "Last Bar Vol / Close: " + str.tostring(last_bar_vol, format.volume) + " / " + str.tostring(close, format.mintick) + "\n" +
+                 "Top Bin (" + str.tostring(last_bin_lo, format.mintick) + "-" + str.tostring(last_bin_hi, format.mintick) + "): " + str.tostring(last_bin_vol, format.volume)
+
+            array.push(_frvp_lb, label.new(x1, rhi, info_text, color=frvpInfoCol, textcolor=color.white, style=label.style_label_down, size=size.small, textalign=text.align_left))
+
+// ============================================================
+// GAUSSIAN FILTER PLOTS
+// ============================================================
+alphaV = calcGaussianAlpha(periodInput, polesInput)
+gmaOut = gaussianSmooth(close, polesInput, alphaV)
+final  = ta.linreg(gmaOut, linreglen, linregoffset)
+
+[ST1, dir1] = pineSupertrend(final, 0.15, 21)
+trend1  = final > ST1 ? 1 : -1
+
+z             = 33
+volMin        = ta.lowest(volume, z)
+volMax        = ta.highest(volume, z)
+volRange      = volMax - volMin
+s_vol         = ta.hma(volRange != 0 ? (volume - volMin) / volRange : 0.0, 4)
+transparency_ = math.min(100 - s_vol*100, 70)
+
+plot(final,
+     color=trend1>0 ? color.new(green1, transparency_*0.5) :
+                      color.new(red1,   transparency_*0.5),
+     linewidth=2)
+barcolor(barcol ? (trend1>0?color.new(green1,transparency_*0.5):
+              color.new(red1,  transparency_*0.5)) : na, title="Bar Coloring")
+
+// ============================================================
+// EMA + ATR TREND VISUAL PLOTS
+// ============================================================
+pEMA = plot(showEMA ? emaTrend : na, title="EMA Trend", color=trendColorFinal, linewidth=emaWidth)
+pATR = plot(showEMA ? atrBandTrend : na, title="ATR Trend Band", color=trendColorFinal, linewidth=1, style=plot.style_linebr)
+fillColorTrend = showFill ? (bullTrend ? fillBull : fillBear) : na
+fill(pEMA, pATR, color=fillColorTrend)
+
+// ============================================================
+// SUPPORT & RESISTANCE (Daily/Weekly/Monthly Zones)
+// ============================================================
+f_adrTuple() =>
+    rng = high - low
+    avg5  = (rng + rng[1] + rng[2] + rng[3] + rng[4]) / 5
+    avg10 = (rng + rng[1] + rng[2] + rng[3] + rng[4] + rng[5] + rng[6] + rng[7] + rng[8] + rng[9]) / 10
+    [open, avg5, avg10]
+
+dcol = #f23645
+wcol = #2962ff
+mcol = #089981
+
+[dopen, adr_5, adr_10] = request.security(syminfo.tickerid, 'D', f_adrTuple(), barmerge.gaps_off, barmerge.lookahead_on)
+[wopen, awr_5, awr_10] = request.security(syminfo.tickerid, 'W', f_adrTuple(), barmerge.gaps_off, barmerge.lookahead_on)
+[mopen, amr_5, amr_10] = request.security(syminfo.tickerid, 'M', f_adrTuple(), barmerge.gaps_off, barmerge.lookahead_on)
+
+adrhigh10 = dopen+(adr_10/2)
+adrhigh5  = dopen+(adr_5/2)
+adrlow5   = dopen-(adr_5/2)
+adrlow10  = dopen-(adr_10/2)
+
+dayh5  = plot(srDaily ? adrhigh5  : na, title="Daily R (Inner)", color=dcol)
+dayh10 = plot(srDaily ? adrhigh10 : na, title="Daily R (Outer)", color=dcol)
+dayl5  = plot(srDaily ? adrlow5   : na, title="Daily S (Inner)", color=dcol)
+dayl10 = plot(srDaily ? adrlow10  : na, title="Daily S (Outer)", color=dcol)
+fill(dayh5,dayh10,color=color.new(dcol,88), title="Daily Resistance Zone")
+fill(dayl5,dayl10,color=color.new(dcol,88), title="Daily Support Zone")
+
+awrhigh10 = wopen+(awr_10/2)
+awrhigh5  = wopen+(awr_5/2)
+awrlow5   = wopen-(awr_5/2)
+awrlow10  = wopen-(awr_10/2)
+
+weekh5  = plot(srWeekly ? awrhigh5  : na, title="Weekly R (Inner)", color=wcol)
+weekh10 = plot(srWeekly ? awrhigh10 : na, title="Weekly R (Outer)", color=wcol)
+weekl5  = plot(srWeekly ? awrlow5   : na, title="Weekly S (Inner)", color=wcol)
+weekl10 = plot(srWeekly ? awrlow10  : na, title="Weekly S (Outer)", color=wcol)
+fill(weekh5,weekh10,color=color.new(wcol,88), title="Weekly Resistance Zone")
+fill(weekl5,weekl10,color=color.new(wcol,88), title="Weekly Support Zone")
+
+amrhigh10 = mopen+(amr_10/2)
+amrhigh5  = mopen+(amr_5/2)
+amrlow5   = mopen-(amr_5/2)
+amrlow10  = mopen-(amr_10/2)
+
+monthh5  = plot(srMonthly ? amrhigh5  : na, title="Monthly R (Inner)", color=mcol)
+monthh10 = plot(srMonthly ? amrhigh10 : na, title="Monthly R (Outer)", color=mcol)
+monthl5  = plot(srMonthly ? amrlow5   : na, title="Monthly S (Inner)", color=mcol)
+monthl10 = plot(srMonthly ? amrlow10  : na, title="Monthly S (Outer)", color=mcol)
+fill(monthh5,monthh10,color=color.new(mcol,88), title="Monthly Resistance Zone")
+fill(monthl5,monthl10,color=color.new(mcol,88), title="Monthly Support Zone")
+
+// ============================================================
+// TRADE LIFECYCLE & ALERT-WISE WEBHOOK ENGINE
+// ============================================================
+f_sl_crossed() =>
+    stp = enableTrailingSL ? trailingStop : stop_y
+    bool hitBull = slCloseConfirm ? (close[1] >= stp[1] and close < stp[1]) : (low[1] >= stp[1] and low < stp[1])
+    bool hitBear = slCloseConfirm ? (close[1] <= stp[1] and close > stp[1]) : (high[1] <= stp[1] and high > stp[1])
+    trigger[1] == 1 ? hitBull : hitBear
+
+f_tp_crossed(tp) =>
+    crossBull = high[1]<=tp[1] and high>tp[1] and ta.barssince(high[1]<=tp[1] and high>tp[1])[1] >= countBull-1
+    crossBear = low[1]>=tp[1]  and low<tp[1]  and ta.barssince(low[1]>=tp[1]  and low<tp[1])[1]  >= countBear-1
+    trigger[1]==1 ? crossBull : crossBear
+
+alert01         = isStandardBuy
+alert02         = bear
+alertStrongBuy  = isStrongBuy
+alertStrongSell = bear and bearTrend
+alertBuyShifted = isStandardBuy and shiftBuyEntryToSl
+alert09         = f_sl_crossed()
+alert11         = f_tp_crossed(tp1_y)
+alert12         = f_tp_crossed(tp2_y)
+alert13         = f_tp_crossed(tp3_y)
+
+f_numStr(float val) =>
+    str.tostring(val)
+
+f_resolveTag() =>
+    string chosen = (useSignalLabelTag and str.length(activeTradeId) > 0) ? activeTradeId : strategyTag
+    f_capTag(chosen)
+
+// Alert-specific notification text tailored to each alert event
+f_buildAlertNotification(string alertCode, string optionType, float levelPx) =>
+    string tagNow  = f_resolveTag()
+    string istNow  = f_fmtIst12(time)
+    string baseHdr = "[" + alertCode + "] " + syminfo.ticker + " (" + timeframe.period + ") | " + istNow + "\nTag: " + tagNow
+    string lvlStr  = na(levelPx) ? "N/A" : str.tostring(math.round_to_mintick(levelPx))
+    string bodyStr = switch alertCode
+        "BUY"         => "🟢 Buy Setup (" + optionType + ") @ " + lvlStr + " | SL: " + f_jsonNum(stop_y) + " | TP1: " + f_jsonNum(tp1_y)
+        "BUY_SHIFTED" => "🔄 Buy Entry Shifted to SL (" + optionType + ") @ " + lvlStr + " | New SL: " + f_jsonNum(stop_y) + " | TP1: " + f_jsonNum(tp1_y)
+        "STRONG_BUY"  => "🚀 Strong Buy Breakout (" + optionType + ") @ " + lvlStr + " | SL: " + f_jsonNum(stop_y) + " | TP1: " + f_jsonNum(tp1_y) + " | TP2: " + f_jsonNum(tp2_y)
+        "SELL"        => "🔴 Sell Setup (" + optionType + ") @ " + lvlStr + " | SL: " + f_jsonNum(stop_y) + " | TP1: " + f_jsonNum(tp1_y)
+        "STRONG_SELL" => "🔻 Strong Sell Breakdown (" + optionType + ") @ " + lvlStr + " | SL: " + f_jsonNum(stop_y) + " | TP1: " + f_jsonNum(tp1_y) + " | TP2: " + f_jsonNum(tp2_y)
+        "STOP_LOSS"   => "🛑 Stop Loss Triggered @ " + lvlStr + " (Close: " + f_jsonNum(close) + ")"
+        "TARGET_1"    => "🎯 Target 1 Hit @ " + lvlStr + " (Close: " + f_jsonNum(close) + ")"
+        "TARGET_2"    => "🎯🎯 Target 2 Hit @ " + lvlStr + " (Close: " + f_jsonNum(close) + ")"
+        "TARGET_3"    => "🏆 Target 3 Hit @ " + lvlStr + " (Close: " + f_jsonNum(close) + ")"
+        => "📌 Alert " + alertCode + " @ " + lvlStr
+    baseHdr + "\n" + bodyStr
+
+// Alert-wise JSON payload with notification + 3 Volume Profile fields (vp_poc, vp_vah, vp_val)
+f_buildAlertWebhookJson(string alertCode, string optionType, float levelPx) =>
+    string notifText = f_buildAlertNotification(alertCode, optionType, levelPx)
+    '{"api_token":' + f_jsonStr(apiToken) +
+     ',"alert_type":' + f_jsonStr(alertCode) +
+     ',"notification":' + f_jsonStr(notifText) +
+     ',"timestamp_ist":' + f_jsonStr(f_fmtIst24(time)) +
+     ',"timeframe":' + f_jsonStr(timeframe.period) +
+     ',"underlying_key":' + f_jsonStr(underlyingKey) +
+     ',"tag":' + f_jsonStr(f_resolveTag()) +
+     ',"price":' + f_jsonNum(close) +
+     ',"level":' + f_jsonNum(levelPx) +
+     ',"sl":' + f_jsonNum(stop_y) +
+     ',"tp1":' + f_jsonNum(tp1_y) +
+     ',"tp2":' + f_jsonNum(tp2_y) +
+     ',"tp3":' + f_jsonNum(tp3_y) +
+     ',"budget_min":' + f_numStr(budgetMin) +
+     ',"budget_max":' + f_numStr(budgetMax) +
+     ',"option_type":' + f_jsonStr(optionType) +
+     ',"lot":' + str.tostring(tradeLot) +
+     ',"execute":' + (executeOrder ? "true" : "false") +
+     ',"vp_poc":' + f_jsonNum(vpPoc) +
+     ',"vp_vah":' + f_jsonNum(vpVah) +
+     ',"vp_val":' + f_jsonNum(vpVal) + '}'
+
+alertFreq = alertFreqOpt == "Once Per Bar Close" ? alert.freq_once_per_bar_close : alert.freq_once_per_bar
+
+f_emitAlertWebhook(bool cond, bool enabledFlag, string alertCode, string optionType, float levelPx) =>
+    if enableWebhook and enabledFlag and cond
+        alert(f_buildAlertWebhookJson(alertCode, optionType, levelPx), alertFreq)
+
+string activeOptSide = trigger == 1 ? buyOptionType : sellOptionType
+
+f_emitAlertWebhook(alertBuyShifted, sendBuyShiftWebhook and alert_1, "BUY_SHIFTED", buyOptionType, effectiveBullEntry)
+f_emitAlertWebhook(alertStrongBuy,  alert_sb,                        "STRONG_BUY",  buyOptionType, effectiveBullEntry)
+f_emitAlertWebhook(alert01 and not alertStrongBuy, alert_1,            "BUY",         buyOptionType, effectiveBullEntry)
+f_emitAlertWebhook(alertStrongSell, alert_ss,                        "STRONG_SELL", sellOptionType, close)
+f_emitAlertWebhook(alert02 and not alertStrongSell, alert_2,           "SELL",        sellOptionType, close)
+f_emitAlertWebhook(alert09,         alert_7,                         "STOP_LOSS",   activeOptSide, stop_y)
+f_emitAlertWebhook(alert11,         alert_8,                         "TARGET_1",    activeOptSide, tp1_y)
+f_emitAlertWebhook(alert12,         alert_9,                         "TARGET_2",    activeOptSide, tp2_y)
+f_emitAlertWebhook(alert13,         alert_10,                        "TARGET_3",    activeOptSide, tp3_y)
+
+// Standard Alertconditions (for manual TradingView UI alerts; customize Message field if needed)
+alertcondition(alert01,         "Buy",             "Buy")
+alertcondition(alertBuyShifted, "Buy Shifted",     "Buy Entry Moved to SL & Recalculated (Buy Only)")
+alertcondition(alert02,         "Sell",            "Sell")
+alertcondition(alertStrongBuy,  "Strong Buy",      "Strong Buy")
+alertcondition(alertStrongSell, "Strong Sell",     "Strong Sell")
+alertcondition(alert09,         "Stop loss",       "Stop loss")
+alertcondition(alert11,         "Target 1",        "Target 1")
+alertcondition(alert12,         "Target 2",        "Target 2")
+alertcondition(alert13,         "Target 3",        "Target 3")
+
+// ============================================================
+// TRADE SL / ENTRY / TARGETS (FROM SIGNAL BAR ONWARDS ONLY)
+// Latest signal only by default; plot lines toggleable (labels always shown)
+// Updates Entry label to "{price} / {12-hr IST}" on candle close at entry
+// Shows "Entry : null / null" until candle close fills entry
+// ============================================================
+f_tpSlMeta() =>
+    string meta = ""
+    if enableDetailedLabels and showTpSlTagInfo
+        if str.length(activeTradeId) > 0
+            meta += "\nTag: " + activeTradeId
+        meta += "\nIST: " + f_getLabelIst(time)
+    meta
+
+var line  tEntryLn = na
+var line  tStopLn  = na
+var line  tTp1Ln   = na
+var line  tTp2Ln   = na
+var line  tTp3Ln   = na
+var line  tTslLn   = na
+
+var label tEntryLb = na
+var label tStopLb  = na
+var label tTp1Lb   = na
+var label tTp2Lb   = na
+var label tTp3Lb   = na
+var label tTslLb   = na
+
+var line[]  tslHistLines  = array.new_line()
+var label[] tslHistLabels = array.new_label()
+
+var bool   tslLive      = false
+var string tTradeMeta   = ""
+var int    tradeStartBi = na
+var float  activeEntryY = na
+var bool   entryFilled  = false
+var string entryFillIst = ""
+
+f_deleteLineArray(line[] arr) =>
+    for i = 0 to array.size(arr) - 1
+        line ln = array.get(arr, i)
+        if not na(ln)
+            line.delete(ln)
+    0
+
+f_deleteLabelArray(label[] arr) =>
+    for i = 0 to array.size(arr) - 1
+        label lb = array.get(arr, i)
+        if not na(lb)
+            label.delete(lb)
+    0
+
+f_freezeLineArray(line[] lnArr, int endBar, bool keep, int maxKeep) =>
+    for i = 0 to array.size(lnArr) - 1
+        line ln = array.get(lnArr, i)
+        if not na(ln)
+            line.set_x2(ln, endBar)
+            if keep
+                array.push(tslHistLines, ln)
+            else
+                line.delete(ln)
+    int maxItems = math.max(maxKeep, 0) * 6
+    while array.size(tslHistLines) > maxItems
+        line.delete(array.shift(tslHistLines))
+    0
+
+f_freezeLabelArray(label[] lbArr, int endBar, bool keep, int maxKeep) =>
+    for i = 0 to array.size(lbArr) - 1
+        label lb = array.get(lbArr, i)
+        if not na(lb)
+            if keep
+                label.set_x(lb, endBar + 1)
+                array.push(tslHistLabels, lb)
+            else
+                label.delete(lb)
+    int maxItems = math.max(maxKeep, 0) * 6
+    while array.size(tslHistLabels) > maxItems
+        label.delete(array.shift(tslHistLabels))
+    0
+
+bool newTradeSignal = bull or bear
+bool allowPrevLines = showPreviousPlotLines and keepClosedLines
+
+if enableTpSlAreas
+    if newTradeSignal and not na(entry_y) and not na(stop_y)
+        line[]  prevLines  = array.from(tEntryLn, tStopLn, tTp1Ln, tTp2Ln, tTp3Ln, tTslLn)
+        label[] prevLabels = array.from(tEntryLb, tStopLb, tTp1Lb, tTp2Lb, tTp3Lb, tTslLb)
+
+        if not showPreviousPlotLines
+            f_deleteLineArray(prevLines)
+            f_deleteLabelArray(prevLabels)
+            while array.size(tslHistLines) > 0
+                line.delete(array.shift(tslHistLines))
+            while array.size(tslHistLabels) > 0
+                label.delete(array.shift(tslHistLabels))
+        else if tslLive
+            f_freezeLineArray(prevLines, bar_index - 1, allowPrevLines and showTpSlLines, maxClosedTrades)
+            f_freezeLabelArray(prevLabels, bar_index - 1, showPreviousPlotLines, maxClosedTrades)
+
+        tEntryLn := na, tStopLn := na, tTp1Ln := na, tTp2Ln := na, tTp3Ln := na, tTslLn := na
+        tEntryLb := na, tStopLb := na, tTp1Lb := na, tTp2Lb := na, tTp3Lb := na, tTslLb := na
+
+        tTradeMeta   := f_tpSlMeta()
+        tslLive      := true
+        tradeStartBi := bar_index
+        activeEntryY := entry_y
+        entryFilled  := false
+        entryFillIst := ""
+
+        // Check if the signal bar itself closes at or past entry
+        if barstate.isconfirmed and not na(activeEntryY)
+            bool hitOnSignalClose = trigger == 1 ? (close >= activeEntryY) : (close <= activeEntryY)
+            if hitOnSignalClose
+                entryFilled  := true
+                entryFillIst := f_fmtIst12(time)
+
+        int startBar = bar_index
+        int rightBar = bar_index + 1
+        string entryLblTxt = f_formatEntryLabelText(activeEntryY, entryFilled, entryFillIst) + tTradeMeta
+
+        if showTpSlLines
+            tEntryLn := line.new(startBar, entry_y, rightBar, entry_y, xloc.bar_index, extend.none, #2962ff, line.style_solid, 2)
+        tEntryLb := label.new(rightBar, entry_y, entryLblTxt,
+             xloc.bar_index, yloc.price, #2962ff, label.style_label_left, color.rgb(255,255,255), lblSz)
+
+        if showTpSlLines
+            tStopLn := line.new(startBar, stop_y, rightBar, stop_y, xloc.bar_index, extend.none, #f23645, line.style_solid, 2)
+        tStopLb := label.new(rightBar, stop_y, "Stop loss : " + str.tostring(math.round_to_mintick(stop_y)) + tTradeMeta,
+             xloc.bar_index, yloc.price, #f23645, label.style_label_left, color.rgb(255,255,255), lblSz)
+
+        if useTP1 and multTP1 != 0 and not na(tp1_y)
+            if showTpSlLines
+                tTp1Ln := line.new(startBar, tp1_y, rightBar, tp1_y, xloc.bar_index, extend.none, #089981, line.style_solid, 2)
+            tTp1Lb := label.new(rightBar, tp1_y, "TP 1 : " + str.tostring(math.round_to_mintick(tp1_y)) + tTradeMeta,
+                 xloc.bar_index, yloc.price, #089981, label.style_label_left, color.rgb(255,255,255), lblSz)
+
+        if useTP2 and multTP2 != 0 and not na(tp2_y)
+            if showTpSlLines
+                tTp2Ln := line.new(startBar, tp2_y, rightBar, tp2_y, xloc.bar_index, extend.none, #089981, line.style_solid, 2)
+            tTp2Lb := label.new(rightBar, tp2_y, "TP 2 : " + str.tostring(math.round_to_mintick(tp2_y)) + tTradeMeta,
+                 xloc.bar_index, yloc.price, #089981, label.style_label_left, color.rgb(255,255,255), lblSz)
+
+        if useTP3 and multTP3 != 0 and not na(tp3_y)
+            if showTpSlLines
+                tTp3Ln := line.new(startBar, tp3_y, rightBar, tp3_y, xloc.bar_index, extend.none, #089981, line.style_solid, 2)
+            tTp3Lb := label.new(rightBar, tp3_y, "TP 3 : " + str.tostring(math.round_to_mintick(tp3_y)) + tTradeMeta,
+                 xloc.bar_index, yloc.price, #089981, label.style_label_left, color.rgb(255,255,255), lblSz)
+
+        if not na(activeTsl)
+            if showTpSlLines
+                tTslLn := line.new(startBar, activeTsl, rightBar, activeTsl, xloc.bar_index, extend.none, #f5c451, line.style_solid, 2)
+            tTslLb := label.new(rightBar, activeTsl, "Trailing SL : " + str.tostring(math.round_to_mintick(activeTsl)) + tTradeMeta,
+                 xloc.bar_index, yloc.price, #f5c451, label.style_label_left, color.rgb(19,23,34), lblSz)
+
+    else if tslLive
+        int rightBar = bar_index + 1
+
+        // Candle-close entry validation (subsequent bars after signal bar; wick-only touches do not qualify)
+        if not entryFilled and barstate.isconfirmed and not na(activeEntryY) and (na(tradeStartBi) or bar_index > tradeStartBi)
+            bool closedAtEntry = trigger == 1 ? (close >= activeEntryY) : (close <= activeEntryY)
+            if closedAtEntry
+                entryFilled  := true
+                entryFillIst := f_fmtIst12(time)
+
+        string entryLblTxt = f_formatEntryLabelText(activeEntryY, entryFilled, entryFillIst) + tTradeMeta
+
+        if not na(tEntryLn)
+            if showTpSlLines
+                line.set_x2(tEntryLn, rightBar)
+            else
+                line.delete(tEntryLn)
+                tEntryLn := na
+        if not na(tEntryLb)
+            label.set_x(tEntryLb, rightBar)
+            label.set_text(tEntryLb, entryLblTxt)
+
+        if not na(tStopLn)
+            if showTpSlLines
+                line.set_x2(tStopLn, rightBar)
+            else
+                line.delete(tStopLn)
+                tStopLn := na
+        if not na(tStopLb)
+            label.set_x(tStopLb, rightBar)
+
+        if not na(tTp1Ln)
+            if showTpSlLines
+                line.set_x2(tTp1Ln, rightBar)
+            else
+                line.delete(tTp1Ln)
+                tTp1Ln := na
+        if not na(tTp1Lb)
+            label.set_x(tTp1Lb, rightBar)
+
+        if not na(tTp2Ln)
+            if showTpSlLines
+                line.set_x2(tTp2Ln, rightBar)
+            else
+                line.delete(tTp2Ln)
+                tTp2Ln := na
+        if not na(tTp2Lb)
+            label.set_x(tTp2Lb, rightBar)
+
+        if not na(tTp3Ln)
+            if showTpSlLines
+                line.set_x2(tTp3Ln, rightBar)
+            else
+                line.delete(tTp3Ln)
+                tTp3Ln := na
+        if not na(tTp3Lb)
+            label.set_x(tTp3Lb, rightBar)
+
+        if not na(activeTsl)
+            if showTpSlLines
+                if na(tTslLn)
+                    tTslLn := line.new(bar_index, activeTsl, rightBar, activeTsl, xloc.bar_index, extend.none, #f5c451, line.style_solid, 2)
+                else
+                    line.set_y1(tTslLn, activeTsl)
+                    line.set_y2(tTslLn, activeTsl)
+                    line.set_x2(tTslLn, rightBar)
+            else if not na(tTslLn)
+                line.delete(tTslLn)
+                tTslLn := na
+
+            if not na(tTslLb)
+                label.set_y(tTslLb, activeTsl)
+                label.set_x(tTslLb, rightBar)
+                label.set_text(tTslLb, "Trailing SL : " + str.tostring(math.round_to_mintick(activeTsl)) + tTradeMeta)
+
+        bool closedBySl = alert09
+        bool closedByTp = (useTP3 and multTP3 != 0 and alert13)
+        if closedBySl or closedByTp
+            if showPreviousPlotLines
+                f_freezeLineArray(array.from(tEntryLn, tStopLn, tTp1Ln, tTp2Ln, tTp3Ln, tTslLn), bar_index, allowPrevLines and showTpSlLines, maxClosedTrades)
+                f_freezeLabelArray(array.from(tEntryLb, tStopLb, tTp1Lb, tTp2Lb, tTp3Lb, tTslLb), bar_index, true, maxClosedTrades)
+                tEntryLn := na, tStopLn := na, tTp1Ln := na, tTp2Ln := na, tTp3Ln := na, tTslLn := na
+                tEntryLb := na, tStopLb := na, tTp1Lb := na, tTp2Lb := na, tTp3Lb := na, tTslLb := na
+            tslLive := false
+else
+    f_deleteLineArray(array.from(tEntryLn, tStopLn, tTp1Ln, tTp2Ln, tTp3Ln, tTslLn))
+    f_deleteLabelArray(array.from(tEntryLb, tStopLb, tTp1Lb, tTp2Lb, tTp3Lb, tTslLb))
+    tEntryLn := na, tStopLn := na, tTp1Ln := na, tTp2Ln := na, tTp3Ln := na, tTslLn := na
+    tEntryLb := na, tStopLb := na, tTp1Lb := na, tTp2Lb := na, tTp3Lb := na, tTslLb := na
+    tslLive      := false
+    tradeStartBi := na
+    activeEntryY := na
+    entryFilled  := false
+    entryFillIst := ""
+
+// ============================================================
+// MARKET DIRECTION (Multi-Timeframe)
+// ============================================================
+var string mktDir = na
+if bull
+    mktDir := "Bullish"
+if bear
+    mktDir := "Bearish"
+
+_1m   = request.security(syminfo.tickerid, "1",   mktDir, lookahead=barmerge.lookahead_off)
+_3m   = request.security(syminfo.tickerid, "3",   mktDir, lookahead=barmerge.lookahead_off)
+_5m   = request.security(syminfo.tickerid, "5",   mktDir, lookahead=barmerge.lookahead_off)
+_15m  = request.security(syminfo.tickerid, "15",  mktDir, lookahead=barmerge.lookahead_off)
+_60m  = request.security(syminfo.tickerid, "60",  mktDir, lookahead=barmerge.lookahead_off)
+_120m = request.security(syminfo.tickerid, "120", mktDir, lookahead=barmerge.lookahead_off)
+_1d   = request.security(syminfo.tickerid, "1D",  mktDir, lookahead=barmerge.lookahead_off)
+_1w   = request.security(syminfo.tickerid, "1W",  mktDir, lookahead=barmerge.lookahead_off)
+
+// ============================================================
+// MOTIVATIONAL MESSAGES
+// ============================================================
+var string[] msgs = array.from(
+     "Trade with Precision and Patience",
+     "Mean Reversion: Study Price Action",
+     "Follow Your Trading Plan",
+     "Consistency in Execution",
+     "Follow Your Strategy Rules",
+     "Study Mean Reversion Patterns",
+     "Patience in Trading",
+     "Trade Your Plan",
+     "Observe Market Conditions",
+     "Trading Requires Discipline",
+     "Learn from Each Trade",
+     "Stay Focused on Process",
+     "Risk Management First",
+     "Plan Your Trades",
+     "Protect Your Capital",
+     "Study Market Reversals",
+     "Focus on Quality Setups",
+     "Follow Your Process",
+     "Execute Your Plan",
+     "Think Systematically",
+     "Manage Your Risk",
+     "Study Price Patterns",
+     "Trade with Discipline",
+     "Focus on Risk Management",
+     "Process Over Outcome")
+
+// ============================================================
+// TABLES (Drawn only on last bar)
+// ============================================================
+var table st = table.new(getTablePosition(tablePosition), 4, 11,
+     border_width=1, bgcolor=themeBgColor, border_color=themeHeaderColor)
+var table tgHelp = table.new(position.middle_center, 1, 1)
+var table watermark = table.new(position.bottom_right, 1, 1)
+
+if barstate.islast
+    if showTable
+        tsz = getTextSize(tableTextSize)
+        hsz = switch tableTextSize
+            "Tiny"   => size.small
+            "Small"  => size.normal
+            "Normal" => size.large
+            "Large"  => size.huge
+            => size.normal
+
+        table.merge_cells(st,0,0,3,0)
+        table.cell(st,0,0,"XM-TradeEdgePro · IST",
+             text_color=#ffffff,bgcolor=color.new(#2962ff,15),
+             text_halign=text.align_center,text_size=hsz)
+
+        table.merge_cells(st,0,1,3,1)
+        table.cell(st,0,1,"Strategy Parameters",
+             text_color=themeTextColor,bgcolor=color.new(themeHeaderColor,0),text_size=tsz)
+
+        dc = bull?themeColorLong:bear?themeColorShort:color.new(themeTextColor,0)
+        table.cell(st,0,2,"Direction", text_color=themeTextColor,bgcolor=color.new(themeBgColor,0), text_size=tsz)
+        table.cell(st,1,2,na(mktDir) ? "—" : mktDir,   text_color=dc,           bgcolor=color.new(themeBgColor,10),text_size=tsz)
+        table.cell(st,2,2,"Fast/Slow",text_color=themeTextColor,bgcolor=color.new(themeBgColor,0), text_size=tsz)
+        table.cell(st,3,2,"5 / 100",  text_color=themeTextColor,bgcolor=color.new(themeBgColor,10),text_size=tsz)
+
+        table.merge_cells(st,0,3,3,3)
+        table.cell(st,0,3,"Current Status",
+             text_color=themeTextColor,bgcolor=color.new(themeHeaderColor,0),text_size=tsz)
+
+        table.cell(st,0,4,"Symbol",text_color=themeTextColor,bgcolor=color.new(themeBgColor,0), text_size=tsz)
+        table.cell(st,1,4,syminfo.ticker,text_color=#7ea6ff,bgcolor=color.new(themeBgColor,10),text_size=tsz)
+        table.cell(st,2,4,"Price", text_color=themeTextColor,bgcolor=color.new(themeBgColor,0), text_size=tsz)
+        table.cell(st,3,4,str.tostring(close,"#.##"),
+             text_color=close>open?themeColorLong:themeColorShort,
+             bgcolor=color.new(themeBgColor,10),text_size=tsz)
+
+        table.merge_cells(st,0,5,3,5)
+        table.cell(st,0,5,"MultiTimeframe Market Direction",
+             text_color=themeTextColor,bgcolor=color.new(themeHeaderColor,0),text_size=tsz)
+
+        table.cell(st,0,6,"1Min", text_color=themeTextColor,bgcolor=color.new(themeBgColor,0),text_size=tsz)
+        table.cell(st,1,6,na(_1m) ? "—" : _1m,  text_color=_1m=="Bullish"?#089981:#f23645, bgcolor=color.new(themeBgColor,10),text_size=tsz)
+        table.cell(st,2,6,"3Min", text_color=themeTextColor,bgcolor=color.new(themeBgColor,0),text_size=tsz)
+        table.cell(st,3,6,na(_3m) ? "—" : _3m,  text_color=_3m=="Bullish"?#089981:#f23645, bgcolor=color.new(themeBgColor,10),text_size=tsz)
+
+        table.cell(st,0,7,"5Min", text_color=themeTextColor,bgcolor=color.new(themeBgColor,0),text_size=tsz)
+        table.cell(st,1,7,na(_5m) ? "—" : _5m,  text_color=_5m=="Bullish"?#089981:#f23645, bgcolor=color.new(themeBgColor,10),text_size=tsz)
+        table.cell(st,2,7,"15Min",text_color=themeTextColor,bgcolor=color.new(themeBgColor,0),text_size=tsz)
+        table.cell(st,3,7,na(_15m) ? "—" : _15m, text_color=_15m=="Bullish"?#089981:#f23645,bgcolor=color.new(themeBgColor,10),text_size=tsz)
+
+        table.cell(st,0,8,"60Min", text_color=themeTextColor,bgcolor=color.new(themeBgColor,0),text_size=tsz)
+        table.cell(st,1,8,na(_60m) ? "—" : _60m,  text_color=_60m=="Bullish"?#089981:#f23645, bgcolor=color.new(themeBgColor,10),text_size=tsz)
+        table.cell(st,2,8,"120Min",text_color=themeTextColor,bgcolor=color.new(themeBgColor,0),text_size=tsz)
+        table.cell(st,3,8,na(_120m) ? "—" : _120m,text_color=_120m=="Bullish"?#089981:#f23645,bgcolor=color.new(themeBgColor,10),text_size=tsz)
+
+        table.cell(st,0,9,"1Day", text_color=themeTextColor,bgcolor=color.new(themeBgColor,0),text_size=tsz)
+        table.cell(st,1,9,na(_1d) ? "—" : _1d,  text_color=_1d=="Bullish"?#089981:#f23645, bgcolor=color.new(themeBgColor,10),text_size=tsz)
+        table.cell(st,2,9,"1Week",text_color=themeTextColor,bgcolor=color.new(themeBgColor,0),text_size=tsz)
+        table.cell(st,3,9,na(_1w) ? "—" : _1w,  text_color=_1w=="Bullish"?#089981:#f23645, bgcolor=color.new(themeBgColor,10),text_size=tsz)
+
+        table.merge_cells(st,0,10,3,10)
+        si = int(math.floor(bar_index/5) % array.size(msgs))
+        table.cell(st,0,10,array.get(msgs,si),
+             bgcolor=color.new(themeHeaderColor,25),
+             text_color=empoweringMessageColor,
+             text_size=tsz,text_halign=text.align_center)
+
+    if showTelegramHelp
+        table.cell(tgHelp, 0, 0,
+             "📌 TELEGRAM ALERT SETUP\n\n" +
+             "STEP 1:\nOpen Telegram\nSearch: @BotFather\nCreate bot using /newbot\n\n" +
+             "STEP 2:\nCopy Bot Token\nPaste into 'Telegram Bot Token'\n\n" +
+             "STEP 3:\nSearch: @userinfobot\nCopy your Chat ID\nPaste into 'Telegram Chat ID'\n\n" +
+             "STEP 4:\nCreate TradingView Alert\nWebhook URL:\nhttps://api.telegram.org/bot<YOUR_BOT_TOKEN>/sendMessage\n\n" +
+             "STEP 5:\nEnable Telegram Alerts ✅",
+             text_color=#d1d4dc, bgcolor=color.new(#1e222d, 0),
+             text_size=size.small, text_halign=text.align_left)
+
+    table.cell(watermark, 0, 0, "Made by Xclusive Money(XM)",
+         text_color=color.new(#7ea6ff, 35), text_size=size.large)
