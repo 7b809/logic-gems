@@ -43,6 +43,13 @@ uniqueTsOnly  = input.bool(true, "Unique Timestamps Only (Nearest Strike)", grou
 requireConf   = input.bool(true, "Require Confirmed Bar", group=grpMatch)
 maxSignals    = input.int(50, "Max Signals Across 4 Tables", minval=1, maxval=50, group=grpMatch)
 
+grpValid      = "Row Validity & Reference Legend"
+validRuleOpt  = input.string("BUY Only", "Calc Strike XM Valid Rule", options=["BUY Only", "BUY / SB", "BUY / SB (No CARRY)"], group=grpValid)
+hideInvalid   = input.bool(false, "Hide Non-Valid Rows in Tables", group=grpValid)
+showLegendTbl = input.bool(true, "Show Valid/Invalid Reference Table", group=grpValid)
+validRowBg    = input.color(color.new(#0f3d1e, 15), "Valid Row Background", group=grpValid)
+invalidRowBg  = input.color(color.new(#3b1418, 25), "Non-Valid Row Background", group=grpValid)
+
 grpTbl      = "Table Display"
 showSecTime = input.bool(true, "Include Seconds in Timestamp", group=grpTbl)
 tblSizeOpt  = input.string("small", "Table Text Size", options=["tiny", "small", "normal"], group=grpTbl)
@@ -144,18 +151,14 @@ f_footprintJson() =>
         '{"enabled":false}'
     else
         volume_row[] fpRows = footprint.rows(fp)
-
-        // Retrieve footprint row objects.
         volume_row pocRow = footprint.poc(fp)
         volume_row vahRow = footprint.vah(fp)
         volume_row valRow = footprint.val(fp)
 
-        // Convert row objects into numeric price levels.
         float pocVal = na(pocRow) ? na : (volume_row.up_price(pocRow) + volume_row.down_price(pocRow)) / 2.0
         float vahVal = na(vahRow) ? na : volume_row.up_price(vahRow)
         float valVal = na(valRow) ? na : volume_row.down_price(valRow)
 
-        // Overall footprint metrics.
         float totVol   = footprint.total_volume(fp)
         float buyVol   = footprint.buy_volume(fp)
         float sellVol  = footprint.sell_volume(fp)
@@ -169,7 +172,7 @@ f_footprintJson() =>
          ',"buy_volume":' + f_jsonNum(buyVol) +
          ',"sell_volume":' + f_jsonNum(sellVol) +
          ',"delta":' + f_jsonNum(deltaVal) + '}'
-         
+
 f_xmCalcSupertrend(float src, float factor, int len) =>
     float atrVal = ta.atr(len)
     float ubRaw  = src + factor * atrVal
@@ -395,12 +398,13 @@ f_parsePack(string pack) =>
 [ce07_ltp, ce07_fb, ce07_fs, ce07_ts, ce07_fc, ce07_xmt, ce07_xmts, ce07_xme, ce07_xmsl, ce07_xmt1, ce07_xmt2, ce07_xmt3, ce07_tag] = f_parsePack(ce07_pack)
 [ce08_ltp, ce08_fb, ce08_fs, ce08_ts, ce08_fc, ce08_xmt, ce08_xmts, ce08_xme, ce08_xmsl, ce08_xmt1, ce08_xmt2, ce08_xmt3, ce08_tag] = f_parsePack(ce08_pack)
 [ce09_ltp, ce09_fb, ce09_fs, ce09_ts, ce09_fc, ce09_xmt, ce09_xmts, ce09_xme, ce09_xmsl, ce09_xmt1, ce09_xmt2, ce09_xmt3, ce09_tag] = f_parsePack(ce09_pack)
-[ce10_ltp, ce10_fb, ce10_fs, ce10_ts, ce10_fc, ce10_xmt, ce10_xmts, ce10_xme, ce10_xmsl, ce10_xmt1, ce10_xmt2, ce10_xmt3, ce10_tag] = f_parsePack(ce10_pack)
+[ce10_ltp, ce10_fb, ce00_fs_x, ce10_ts, ce10_fc, ce10_xmt, ce10_xmts, ce10_xme, ce10_xmsl, ce10_xmt1, ce10_xmt2, ce10_xmt3, ce10_tag] = f_parsePack(ce10_pack)
 [ce11_ltp, ce11_fb, ce11_fs, ce11_ts, ce11_fc, ce11_xmt, ce11_xmts, ce11_xme, ce11_xmsl, ce11_xmt1, ce11_xmt2, ce11_xmt3, ce11_tag] = f_parsePack(ce11_pack)
 [ce12_ltp, ce12_fb, ce12_fs, ce12_ts, ce12_fc, ce12_xmt, ce12_xmts, ce12_xme, ce12_xmsl, ce12_xmt1, ce12_xmt2, ce12_xmt3, ce12_tag] = f_parsePack(ce12_pack)
 [ce13_ltp, ce13_fb, ce13_fs, ce13_ts, ce13_fc, ce13_xmt, ce13_xmts, ce13_xme, ce13_xmsl, ce13_xmt1, ce13_xmt2, ce13_xmt3, ce13_tag] = f_parsePack(ce13_pack)
 [ce14_ltp, ce14_fb, ce14_fs, ce14_ts, ce14_fc, ce14_xmt, ce14_xmts, ce14_xme, ce14_xmsl, ce14_xmt1, ce14_xmt2, ce14_xmt3, ce14_tag] = f_parsePack(ce14_pack)
 [ce15_ltp, ce15_fb, ce15_fs, ce15_ts, ce15_fc, ce15_xmt, ce15_xmts, ce15_xme, ce15_xmsl, ce15_xmt1, ce15_xmt2, ce15_xmt3, ce15_tag] = f_parsePack(ce15_pack)
+int ce10_fs = ce00_fs_x
 
 [pe00_ltp, pe00_fb, pe00_fs, pe00_ts, pe00_fc, pe00_xmt, pe00_xmts, pe00_xme, pe00_xmsl, pe00_xmt1, pe00_xmt2, pe00_xmt3, pe00_tag] = f_parsePack(pe00_pack)
 [pe01_ltp, pe01_fb, pe01_fs, pe01_ts, pe01_fc, pe01_xmt, pe01_xmts, pe01_xme, pe01_xmsl, pe01_xmt1, pe01_xmt2, pe01_xmt3, pe01_tag] = f_parsePack(pe01_pack)
@@ -478,6 +482,8 @@ var string[] sigXmLevels   = array.new_string()
 var string[] sigXmInfo     = array.new_string()
 var string[] sigXmType     = array.new_string()
 var string[] sigXmOpp      = array.new_string()
+var bool[]   sigXmValid    = array.new_bool()
+var string[] sigXmReason   = array.new_string()
 
 if na(curSessionYmd) or activeYmd != curSessionYmd
     int prevYmd = curSessionYmd
@@ -496,6 +502,8 @@ if na(curSessionYmd) or activeYmd != curSessionYmd
     array.clear(sigXmInfo)
     array.clear(sigXmType)
     array.clear(sigXmOpp)
+    array.clear(sigXmValid)
+    array.clear(sigXmReason)
     bool clearedOk = f_safeMapClear(rowAuditMap, "session_rollover_" + str.tostring(prevYmd) + "_to_" + str.tostring(activeYmd), activeYmd)
     if not clearedOk and enableLogs
         log.error("[SESSION_RESET_ERR] Failed to verify empty map on session rollover")
@@ -574,6 +582,35 @@ f_findOppositeLegSameDirXm(bool isCe, string baseType, int barTs) =>
 
     hitCount == 0 ? "" : (hitCount > 1 ? (firstHit + " (+" + str.tostring(hitCount - 1) + ")") : firstHit)
 
+f_hasOppositeLegExactType(bool isCe, string wantType, int barTs) =>
+    bool matched = false
+    for i = 0 to 15
+        int    candTs  = isCe ? peXmTsArr.get(i)   : ceXmTsArr.get(i)
+        string candTyp = isCe ? peXmTypeArr.get(i) : ceXmTypeArr.get(i)
+        if not na(candTs) and candTs == barTs and candTyp == wantType
+            matched := true
+            break
+    matched
+
+f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExactSell) =>
+    bool isBuyBase = switch ruleMode
+        "BUY Only"            => (xmType == "BUY")
+        "BUY / SB (No CARRY)" => (xmType == "BUY" or xmType == "SB") and (xmStatus != "CARRY")
+        => (xmType == "BUY" or xmType == "SB")
+
+    bool isSsWithOppSell = (xmType == "SS") and oppIsExactSell
+
+    if xmType == "—" or xmStatus == "NA"
+        [false, "XM_NA"]
+    else if isSsWithOppSell
+        [true, "VALID_SS_OPP_SELL"]
+    else if not isBuyBase
+        [false, "XM_" + xmType]
+    else if ruleMode == "BUY / SB (No CARRY)" and xmStatus == "CARRY"
+        [false, "XM_CARRY"]
+    else
+        [true, "VALID_" + xmType]
+
 f_rowJson(int idx) =>
     '{"index":' + str.tostring(idx + 1) +
      ',"bar_time":' + str.tostring(array.get(sigBarTimes, idx)) +
@@ -589,7 +626,9 @@ f_rowJson(int idx) =>
      ',"xm_levels":' + f_jsonEsc(array.get(sigXmLevels, idx)) +
      ',"xm_info":' + f_jsonEsc(array.get(sigXmInfo, idx)) +
      ',"xm_type":' + f_jsonEsc(array.get(sigXmType, idx)) +
-     ',"xm_opp_leg":' + f_jsonEsc(array.get(sigXmOpp, idx)) + '}'
+     ',"xm_opp_leg":' + f_jsonEsc(array.get(sigXmOpp, idx)) +
+     ',"xm_valid":' + (array.get(sigXmValid, idx) ? "true" : "false") +
+     ',"xm_valid_reason":' + f_jsonEsc(array.get(sigXmReason, idx)) + '}'
 
 f_buildFullWebhookJson(int latestIdx) =>
     string rowsJson = ""
@@ -606,6 +645,7 @@ f_buildFullWebhookJson(int latestIdx) =>
      ',"timeframe":' + f_jsonEsc(timeframe.period) +
      ',"session_ymd":' + str.tostring(curSessionYmd) +
      ',"row_count":' + str.tostring(total) +
+     ',"valid_rule":' + f_jsonEsc(validRuleOpt) +
      ',"footprint":' + f_footprintJson() +
      ',"rows":[' + rowsJson + ']}'
 
@@ -633,12 +673,14 @@ f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, floa
         xmTp3   := f_clampTick(isCe ? ceXmTp3Arr.get(sIdx) : peXmTp3Arr.get(sIdx))
         xmLeg   := isCe ? ceTagArr.get(sIdx)    : peTagArr.get(sIdx)
 
-    string xmStatus = na(xmTs) ? "NA" : (xmTs == time ? "MATCH" : "CARRY")
-    string xmLvlStr = na(xmEntry) ? "—" :
+    string xmStatus       = na(xmTs) ? "NA" : (xmTs == time ? "MATCH" : "CARRY")
+    string xmLvlStr       = na(xmEntry) ? "—" :
          "E:" + f_numText(xmEntry) + " SL:" + f_numText(xmSl) + " T:" + f_numText(xmTp1) + "/" + f_numText(xmTp2) + "/" + f_numText(xmTp3)
-    string xmTsStr  = na(xmTs) ? "—" : str.format_time(xmTs, fmtIst, IST_TZ)
-    string xmSigStr = xmType + " [" + xmLeg + "|" + xmStatus + "] @ " + xmTsStr
-    string xmOppStr = sIdx >= 0 ? f_findOppositeLegSameDirXm(isCe, xmType, time) : ""
+    string xmTsStr        = na(xmTs) ? "—" : str.format_time(xmTs, fmtIst, IST_TZ)
+    string xmSigStr       = xmType + " [" + xmLeg + "|" + xmStatus + "] @ " + xmTsStr
+    string xmOppStr       = sIdx >= 0 ? f_findOppositeLegSameDirXm(isCe, xmType, time) : ""
+    bool   oppIsExactSell = sIdx >= 0 ? f_hasOppositeLegExactType(isCe, "SELL", time) : false
+    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell)
 
     int newIdx = array.size(sigStrikeDisp)
     array.push(sigBarTimes,   time)
@@ -655,6 +697,8 @@ f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, floa
     array.push(sigXmInfo,     xmSigStr)
     array.push(sigXmType,     xmType)
     array.push(sigXmOpp,      xmOppStr)
+    array.push(sigXmValid,    isValidRow)
+    array.push(sigXmReason,   validReason)
 
     string rowKey = str.tostring(time) + "_" + strikeDisp + "_" + pairCode
     map.put(rowAuditMap, rowKey, f_rowJson(newIdx))
@@ -742,7 +786,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                         bestPair     := "PE_BUY+CE_SELL"
                         bestCrossStk := true
                         bestDisp     := f_formatStrikeDisp(buyStrike, sellStrike, bestPair, true)
-                        bestCeLtp    := ceLtpArr.get(bestPeSellIdx)
+                        bestCeLtp    := ceLtpArr.get(bestCeSellIdx)
                         bestPeLtp    := peLtpArr.get(bestPeBuyIdx)
 
             if bestIdx >= 0
@@ -814,17 +858,50 @@ if enableWebhook and newSignalAdded and barAllowed
 alertcondition(newSignalAdded and barAllowed, title="New Same-Time Row Webhook", message="Check alert() JSON payload for all stored rows.")
 
 // ─────────────────────────────────────────────────────────────
-// 4 Tables (11 columns: original 8 + Levels + XM Signal + XM Opp Leg)
+// Reference Legend Table (Top Right) + 4 Signal Tables (12 cols)
 // ─────────────────────────────────────────────────────────────
-var table tbl1 = table.new(position.bottom_left,   11, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
-var table tbl2 = table.new(position.bottom_center, 11, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
-var table tbl3 = table.new(position.bottom_right,  11, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
-var table tbl4 = table.new(position.top_right,     11, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tblLegend = table.new(position.top_right,    3,  5,  bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl1      = table.new(position.bottom_left,  12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl2      = table.new(position.bottom_center,12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl3      = table.new(position.bottom_right, 12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl4      = table.new(position.middle_right, 12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+
+f_renderLegend(table tbl, string tSize, int validCnt, int invalidCnt, int totalCnt) =>
+    table.clear(tbl, 0, 0, 2, 4)
+    if showLegendTbl
+        table.cell(tbl, 0, 0, "Ref",       text_color=color.white,  bgcolor=color.black,    text_size=tSize)
+        table.cell(tbl, 1, 0, "Rule",      text_color=color.white,  bgcolor=color.black,    text_size=tSize)
+        table.cell(tbl, 2, 0, "Count",     text_color=color.white,  bgcolor=color.black,    text_size=tSize)
+
+        table.cell(tbl, 0, 1, "■",         text_color=color.lime,   bgcolor=validRowBg,     text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 1, "VALID (" + validRuleOpt + ")", text_color=color.lime, bgcolor=validRowBg, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 1, str.tostring(validCnt), text_color=color.white, bgcolor=validRowBg, text_size=tSize, text_halign=text.align_right)
+
+        table.cell(tbl, 0, 2, "■",         text_color=color.red,    bgcolor=invalidRowBg,   text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 2, "NOT VALID", text_color=color.red,  bgcolor=invalidRowBg, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 2, str.tostring(invalidCnt), text_color=color.white, bgcolor=invalidRowBg, text_size=tSize, text_halign=text.align_right)
+
+        table.cell(tbl, 0, 3, "Σ",         text_color=color.aqua,   bgcolor=color.black,    text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 3, "Total Stored", text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 3, str.tostring(totalCnt), text_color=color.aqua, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
+
+        string filtTxt = hideInvalid ? "FILTER: VALID ONLY" : "FILTER: ALL ROWS"
+        table.cell(tbl, 0, 4, "i",         text_color=color.yellow, bgcolor=color.black,    text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 4, filtTxt,     text_color=color.yellow, bgcolor=color.black,    text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 4, "Calc XM",   text_color=color.silver, bgcolor=color.black,    text_size=tSize, text_halign=text.align_right)
 
 f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, string tSize, string hdrMeta) =>
-    table.clear(tbl, 0, 0, 10, 25)
-    int totalStored  = math.min(array.size(sigStrikeDisp), maxSignals)
-    int countInChunk = startIdx < totalStored ? math.min(endIdx, totalStored) - startIdx : 0
+    table.clear(tbl, 0, 0, 11, 25)
+    int[] dispIndices = array.new_int()
+    int   totalStored = math.min(array.size(sigStrikeDisp), maxSignals)
+    if totalStored > 0
+        for i = 0 to totalStored - 1
+            bool ok = not hideInvalid or array.get(sigXmValid, i)
+            if ok
+                array.push(dispIndices, i)
+
+    int dispTotal    = array.size(dispIndices)
+    int countInChunk = startIdx < dispTotal ? math.min(endIdx, dispTotal) - startIdx : 0
 
     if countInChunk == 0 and not showEmptyT
         na
@@ -841,13 +918,14 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, string tSize, s
         table.cell(tbl, 8,  0, "Levels",          text_color=color.white, bgcolor=color.black, text_size=tSize)
         table.cell(tbl, 9,  0, "XM Signal",       text_color=color.white, bgcolor=color.black, text_size=tSize)
         table.cell(tbl, 10, 0, "XM Opp Leg",      text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 11, 0, "Valid",           text_color=color.white, bgcolor=color.black, text_size=tSize)
 
         if countInChunk == 0
-            for c = 0 to 10
+            for c = 0 to 11
                 table.cell(tbl, c, 1, c == 1 ? "No signals" : "—", text_color=color.gray, bgcolor=color.black, text_size=tSize)
         else
             for offset = 0 to countInChunk - 1
-                int    idx      = startIdx + offset
+                int    idx      = array.get(dispIndices, startIdx + offset)
                 string stkDisp  = array.get(sigStrikeDisp, idx)
                 string calcStk  = array.get(sigCalcStrike, idx)
                 string calcInfo = array.get(sigCalcStInfo, idx)
@@ -860,26 +938,41 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, string tSize, s
                 string xmInfo   = array.get(sigXmInfo, idx)
                 string xmTyp    = array.get(sigXmType, idx)
                 string xmOpp    = array.get(sigXmOpp, idx)
+                bool   isValid  = array.get(sigXmValid, idx)
+                color  rowBg    = isValid ? validRowBg : invalidRowBg
                 bool   isCarry  = str.contains(xmInfo, "CARRY")
                 color  xmCol    = isCarry ? color.orange : ((xmTyp == "BUY" or xmTyp == "SB") ? color.lime : (xmTyp == "SELL" or xmTyp == "SS") ? color.red : color.silver)
                 color  oppCol   = str.contains(xmOpp, "BUY") or str.contains(xmOpp, "SB") ? color.lime : str.contains(xmOpp, "SELL") or str.contains(xmOpp, "SS") ? color.red : color.silver
+                color  valCol   = isValid ? color.lime : color.red
+                string valTxt   = isValid ? "valid" : "not valid"
 
-                table.cell(tbl, 0,  offset + 1, str.tostring(idx + 1), text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
-                table.cell(tbl, 1,  offset + 1, stkDisp,               text_color=color.white,  bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 2,  offset + 1, calcStk,               text_color=color.aqua,   bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
-                table.cell(tbl, 3,  offset + 1, calcInfo,              text_color=calcCol,      bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 4,  offset + 1, label,                 text_color=prCol,        bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
-                table.cell(tbl, 5,  offset + 1, f_numText(array.get(sigCeLtp, idx)) + " / " + f_numText(array.get(sigPeLtp, idx)), text_color=color.yellow, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 6,  offset + 1, f_numText(array.get(sigNiftyLtp, idx)), text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 7,  offset + 1, array.get(sigTimesIst, idx), text_color=isCross ? color.orange : color.aqua, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 8,  offset + 1, xmLvl,                 text_color=color.white,  bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
-                table.cell(tbl, 9,  offset + 1, xmInfo,                text_color=xmCol,        bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
-                table.cell(tbl, 10, offset + 1, xmOpp,                 text_color=oppCol,       bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
+                table.cell(tbl, 0,  offset + 1, str.tostring(idx + 1), text_color=color.silver, bgcolor=rowBg, text_size=tSize, text_halign=text.align_center)
+                table.cell(tbl, 1,  offset + 1, stkDisp,               text_color=color.white,  bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 2,  offset + 1, calcStk,               text_color=color.aqua,   bgcolor=rowBg, text_size=tSize, text_halign=text.align_center)
+                table.cell(tbl, 3,  offset + 1, calcInfo,              text_color=calcCol,      bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 4,  offset + 1, label,                 text_color=prCol,        bgcolor=rowBg, text_size=tSize, text_halign=text.align_center)
+                table.cell(tbl, 5,  offset + 1, f_numText(array.get(sigCeLtp, idx)) + " / " + f_numText(array.get(sigPeLtp, idx)), text_color=color.yellow, bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 6,  offset + 1, f_numText(array.get(sigNiftyLtp, idx)), text_color=color.silver, bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 7,  offset + 1, array.get(sigTimesIst, idx), text_color=isCross ? color.orange : color.aqua, bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                table.cell(tbl, 8,  offset + 1, xmLvl,                 text_color=color.white,  bgcolor=rowBg, text_size=tSize, text_halign=text.align_left)
+                table.cell(tbl, 9,  offset + 1, xmInfo,                text_color=xmCol,        bgcolor=rowBg, text_size=tSize, text_halign=text.align_left)
+                table.cell(tbl, 10, offset + 1, xmOpp,                 text_color=oppCol,       bgcolor=rowBg, text_size=tSize, text_halign=text.align_left)
+                table.cell(tbl, 11, offset + 1, valTxt,                text_color=valCol,       bgcolor=rowBg, text_size=tSize, text_halign=text.align_center)
 
 if barstate.islast
     string tSize   = f_txtSize(tblSizeOpt)
     string modeTag = useCustomDate ? " [ADV]" : (isWeekendAuto ? " [LAST MKT]" : " [TODAY]")
     string hdrMeta = na(curSessionYmd) ? "" : " " + str.tostring(curSessionYmd) + modeTag
+
+    int totalStored = math.min(array.size(sigStrikeDisp), maxSignals)
+    int validCnt    = 0
+    if totalStored > 0
+        for i = 0 to totalStored - 1
+            if array.get(sigXmValid, i)
+                validCnt += 1
+    int invalidCnt = totalStored - validCnt
+
+    f_renderLegend(tblLegend, tSize, validCnt, invalidCnt, totalStored)
 
     f_renderChunk(tbl3, 1, 0,  25, tSize, hdrMeta)
     f_renderChunk(tbl1, 2, 25, 50, tSize, hdrMeta)
