@@ -62,9 +62,10 @@ tblSizeOpt  = input.string("small", "Table Text Size", options=["tiny", "small",
 showEmptyT  = input.bool(false, "Show Empty Slot Tables", group=grpTbl)
 
 grpHook         = "Webhook & Logging"
-enableWebhook   = input.bool(true, "Fire JSON Webhook via alert()", group=grpHook)
-webhookAllRows  = input.bool(false, "Include All Stored Rows in Payload", group=grpHook)
+enableWebhook   = input.bool(true, "Fire JSON Webhook via alert() (Row-Wise)", group=grpHook)
+webhookAllRows  = input.bool(false, "Fire All Stored Rows on New Signal", group=grpHook)
 webhookSourceId = input.string("TV_ST_SAME_TIME_V6", "Webhook Source Tag", group=grpHook)
+indicatorTitle  = input.string("Supertrend Pair Monitor + Webhook", "Indicator Title (Metadata)", group=grpHook)
 enableLogs      = input.bool(true, "Enable Pine Logs (info/warn/error)", group=grpHook)
 useFootprintApi = input.bool(false, "Read Footprint API (Footprint Charts Only)", group=grpHook)
 fpTicks         = input.int(100, "Footprint Ticks Per Row", minval=1, group=grpHook)
@@ -86,6 +87,9 @@ f_lastMarketDayTs(int refTs, string tz) =>
 f_ymdFromTs(int ts, string tz) =>
     year(ts, tz) * 10000 + month(ts, tz) * 100 + dayofmonth(ts, tz)
 
+f_ymdIsoFromTs(int ts, string tz) =>
+    str.format_time(ts, "yyyy-MM-dd", tz)
+
 f_numText(float v) =>
     na(v) ? "—" : str.tostring(v, format.mintick)
 
@@ -97,6 +101,13 @@ f_jsonEsc(string s) =>
     clean := str.replace_all(clean, "\\", "\\\\")
     clean := str.replace_all(clean, "\"", "\\\"")
     '"' + clean + '"'
+
+f_jsonStrOrNull(string s) =>
+    (na(s) or str.length(str.trim(s)) == 0 or s == "—") ? "null" : f_jsonEsc(s)
+
+f_p1FieldName(int sessionYmd) =>
+    string ymdStr = na(sessionYmd) ? "20261224" : str.tostring(sessionYmd)
+    "p1_1_25_" + ymdStr + "_adv"
 
 f_txtSize(string s) =>
     s == "tiny" ? size.tiny : s == "normal" ? size.normal : size.small
@@ -138,10 +149,10 @@ f_calcStrikeLabel(float spotVal, string pairCode, string stepStr) =>
 // sigOhlc format: TICKER OPEN/HIGH/LOW/CLOSE
 f_calcClassicS1(string sigOhlc) =>
     string[] parts = str.split(sigOhlc, "/")
-    float highVal = array.size(parts) > 1 ? str.tonumber(array.get(parts, 1)) : float(na)
-    float lowVal  = array.size(parts) > 2 ? str.tonumber(array.get(parts, 2)) : float(na)
+    float highVal  = array.size(parts) > 1 ? str.tonumber(array.get(parts, 1)) : float(na)
+    float lowVal   = array.size(parts) > 2 ? str.tonumber(array.get(parts, 2)) : float(na)
     float closeVal = array.size(parts) > 3 ? str.tonumber(array.get(parts, 3)) : float(na)
-    float pivot = not na(highVal) and not na(lowVal) and not na(closeVal) ? (highVal + lowVal + closeVal) / 3.0 : float(na)
+    float pivot    = not na(highVal) and not na(lowVal) and not na(closeVal) ? (highVal + lowVal + closeVal) / 3.0 : float(na)
     not na(pivot) and not na(highVal) ? (2.0 * pivot) - highVal : float(na)
 
 f_clampTick(float v) =>
@@ -163,33 +174,6 @@ f_safeMapClear(map<string, string> m, string reason, int sessionYmd) =>
     postSz == 0
 
 footprint fp = useFootprintApi ? request.footprint(fpTicks) : na
-
-f_footprintJson() =>
-    if not useFootprintApi or na(fp)
-        '{"enabled":false}'
-    else
-        volume_row[] fpRows = footprint.rows(fp)
-        volume_row pocRow = footprint.poc(fp)
-        volume_row vahRow = footprint.vah(fp)
-        volume_row valRow = footprint.val(fp)
-
-        float pocVal = na(pocRow) ? na : (volume_row.up_price(pocRow) + volume_row.down_price(pocRow)) / 2.0
-        float vahVal = na(vahRow) ? na : volume_row.up_price(vahRow)
-        float valVal = na(valRow) ? na : volume_row.down_price(valRow)
-
-        float totVol   = footprint.total_volume(fp)
-        float buyVol   = footprint.buy_volume(fp)
-        float sellVol  = footprint.sell_volume(fp)
-        float deltaVal = footprint.delta(fp)
-
-        '{"enabled":true,"row_count":' + str.tostring(array.size(fpRows)) +
-         ',"poc":' + f_jsonNum(pocVal) +
-         ',"vah":' + f_jsonNum(vahVal) +
-         ',"val":' + f_jsonNum(valVal) +
-         ',"total_volume":' + f_jsonNum(totVol) +
-         ',"buy_volume":' + f_jsonNum(buyVol) +
-         ',"sell_volume":' + f_jsonNum(sellVol) +
-         ',"delta":' + f_jsonNum(deltaVal) + '}'
 
 f_xmCalcSupertrend(float src, float factor, int len) =>
     float atrVal = ta.atr(len)
@@ -529,29 +513,33 @@ bool   isWeekendAuto = not useCustomDate and (autoMarketYmd != rawNowYmd)
 // ─────────────────────────────────────────────────────────────
 // Stored Same-Time Supertrend Signals + XM-Edge Snapshot
 // ─────────────────────────────────────────────────────────────
-var int      curSessionYmd = na
-var int[]    sigBarTimes   = array.new_int()
-var string[] sigStrikeDisp = array.new_string()
-var string[] sigCalcStrike = array.new_string()
-var float[]  sigCalcPrice  = array.new_float()
-var string[] sigCalcStInfo = array.new_string()
-var string[] sigPairs      = array.new_string()
-var bool[]   sigCrossStk   = array.new_bool()
-var string[] sigTimesIst   = array.new_string()
-var float[]  sigCeLtp      = array.new_float()
-var float[]  sigPeLtp      = array.new_float()
-var float[]  sigNiftyLtp   = array.new_float()
-var string[] sigXmLevels   = array.new_string()
-var string[] sigXmInfo     = array.new_string()
-var string[] sigXmDisplay  = array.new_string()
-var string[] sigXmType     = array.new_string()
-var string[] sigXmOpp      = array.new_string()
-var bool[]   sigXmValid    = array.new_bool()
-var string[] sigXmReason   = array.new_string()
+var int      curSessionYmd  = na
+var string   curSessionIso  = ""
+var int[]    sigBarTimes    = array.new_int()
+var string[] sigStrikeDisp  = array.new_string()
+var string[] sigCalcStrike  = array.new_string()
+var float[]  sigCalcPrice   = array.new_float()
+var string[] sigCalcStInfo  = array.new_string()
+var string[] sigPairs       = array.new_string()
+var bool[]   sigCrossStk    = array.new_bool()
+var string[] sigTimesIst    = array.new_string()
+var float[]  sigCeLtp       = array.new_float()
+var float[]  sigPeLtp       = array.new_float()
+var float[]  sigNiftyLtp    = array.new_float()
+var string[] sigXmLevels    = array.new_string()
+var string[] sigXmInfo      = array.new_string()
+var string[] sigXmDisplay   = array.new_string()
+var string[] sigXmAction    = array.new_string()
+var string[] sigXmSigTime   = array.new_string()
+var string[] sigXmType      = array.new_string()
+var string[] sigXmOpp       = array.new_string()
+var bool[]   sigXmValid     = array.new_bool()
+var string[] sigXmReason    = array.new_string()
 
 if na(curSessionYmd) or activeYmd != curSessionYmd
     int prevYmd = curSessionYmd
     curSessionYmd := activeYmd
+    curSessionIso := useCustomDate ? f_ymdIsoFromTs(targetDateInp, IST_TZ) : f_ymdIsoFromTs(marketDayTs, IST_TZ)
     array.clear(sigBarTimes)
     array.clear(sigStrikeDisp)
     array.clear(sigCalcStrike)
@@ -566,6 +554,8 @@ if na(curSessionYmd) or activeYmd != curSessionYmd
     array.clear(sigXmLevels)
     array.clear(sigXmInfo)
     array.clear(sigXmDisplay)
+    array.clear(sigXmAction)
+    array.clear(sigXmSigTime)
     array.clear(sigXmType)
     array.clear(sigXmOpp)
     array.clear(sigXmValid)
@@ -677,44 +667,45 @@ f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExac
     else
         [true, "VALID_" + xmType]
 
-f_rowJson(int idx) =>
-    '{"index":' + str.tostring(idx + 1) +
-     ',"bar_time":' + str.tostring(array.get(sigBarTimes, idx)) +
-     ',"time_ist":' + f_jsonEsc(array.get(sigTimesIst, idx)) +
-     ',"strike_disp":' + f_jsonEsc(array.get(sigStrikeDisp, idx)) +
-     ',"calc_strike":' + f_jsonEsc(array.get(sigCalcStrike, idx)) +
-     ',"calc_price_s1":' + f_jsonNum(array.get(sigCalcPrice, idx)) +
-     ',"calc_st_info":' + f_jsonEsc(array.get(sigCalcStInfo, idx)) +
-     ',"pair":' + f_jsonEsc(array.get(sigPairs, idx)) +
-     ',"cross_strike":' + (array.get(sigCrossStk, idx) ? "true" : "false") +
-     ',"ce_ltp":' + f_jsonNum(array.get(sigCeLtp, idx)) +
-     ',"pe_ltp":' + f_jsonNum(array.get(sigPeLtp, idx)) +
-     ',"spot_ltp":' + f_jsonNum(array.get(sigNiftyLtp, idx)) +
-     ',"xm_levels":' + f_jsonEsc(array.get(sigXmLevels, idx)) +
-     ',"xm_info":' + f_jsonEsc(array.get(sigXmInfo, idx)) +
-     ',"xm_type":' + f_jsonEsc(array.get(sigXmType, idx)) +
-     ',"xm_opp_leg":' + f_jsonEsc(array.get(sigXmOpp, idx)) +
-     ',"xm_valid":' + (array.get(sigXmValid, idx) ? "true" : "false") +
-     ',"xm_valid_reason":' + f_jsonEsc(array.get(sigXmReason, idx)) + '}'
+f_singleRowWebhookJson(int idx) =>
+    string p1Key      = f_p1FieldName(curSessionYmd)
+    string stkDisp    = array.get(sigStrikeDisp, idx)
+    string calcStk    = array.get(sigCalcStrike, idx)
+    float  calcPrice  = array.get(sigCalcPrice, idx)
+    string pairCode   = array.get(sigPairs, idx)
+    bool   isCross    = array.get(sigCrossStk, idx)
+    string pairTagJson = isCross ? '"XSTK"' : "null"
+    float  spotVal    = array.get(sigNiftyLtp, idx)
+    string stTime     = array.get(sigTimesIst, idx)
+    string xmDisp     = array.get(sigXmDisplay, idx)
+    string xmAction   = array.get(sigXmAction, idx)
+    string xmSigTime  = array.get(sigXmSigTime, idx)
+    string xmOpp      = array.get(sigXmOpp, idx)
+    bool   isValid    = array.get(sigXmValid, idx)
+    string validTxt   = isValid ? "valid" : "not valid"
+    string dateStr    = str.length(curSessionIso) > 0 ? curSessionIso : str.tostring(curSessionYmd)
 
-f_buildFullWebhookJson(int latestIdx) =>
-    string rowsJson = ""
-    int total = array.size(sigStrikeDisp)
-    if webhookAllRows and total > 0
-        for i = 0 to total - 1
-            string sep = i > 0 ? "," : ""
-            rowsJson := rowsJson + sep + f_rowJson(i)
-    else if total > 0 and latestIdx >= 0
-        rowsJson := f_rowJson(latestIdx)
-
-    '{"source":' + f_jsonEsc(webhookSourceId) +
+    '{"metadata":{"date":' + f_jsonEsc(dateStr) +
+     ',"session_ymd":' + str.tostring(curSessionYmd) +
+     ',"indicator_title":' + f_jsonEsc(indicatorTitle) +
+     ',"source":' + f_jsonEsc(webhookSourceId) +
      ',"symbol":' + f_jsonEsc(syminfo.tickerid) +
      ',"timeframe":' + f_jsonEsc(timeframe.period) +
-     ',"session_ymd":' + str.tostring(curSessionYmd) +
-     ',"row_count":' + str.tostring(total) +
      ',"valid_rule":' + f_jsonEsc(validRuleOpt) +
-     ',"footprint":' + f_footprintJson() +
-     ',"rows":[' + rowsJson + ']}'
+     '},"row":{"index":' + str.tostring(idx + 1) +
+     ',"' + p1Key + '":' + f_jsonStrOrNull(stkDisp) +
+     ',"calc_strike":' + f_jsonStrOrNull(calcStk) +
+     ',"calc_price_s1":' + f_jsonNum(calcPrice) +
+     ',"pair":' + f_jsonStrOrNull(pairCode) +
+     ',"pair_tag":' + pairTagJson +
+     ',"spot":' + f_jsonNum(spotVal) +
+     ',"st_time":' + f_jsonStrOrNull(stTime) +
+     ',"xm_signal":' + f_jsonStrOrNull(xmDisp) +
+     ',"xm_signal_action":' + f_jsonStrOrNull(xmAction) +
+     ',"xm_signal_time":' + f_jsonStrOrNull(xmSigTime) +
+     ',"xm_opp_leg":' + f_jsonStrOrNull(xmOpp) +
+     ',"valid":' + f_jsonEsc(validTxt) +
+     ',"is_valid":' + (isValid ? "true" : "false") + '}}'
 
 f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, float pLtp, float spotLtp) =>
     string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
@@ -766,22 +757,24 @@ f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, floa
     array.push(sigXmLevels,   xmLvlStr)
     array.push(sigXmInfo,     xmSigStr)
     array.push(sigXmDisplay,  xmDisplayStr)
+    array.push(sigXmAction,   xmType)
+    array.push(sigXmSigTime,  xmTsStr)
     array.push(sigXmType,     xmType)
     array.push(sigXmOpp,      xmOppStr)
     array.push(sigXmValid,    isValidRow)
     array.push(sigXmReason,   validReason)
 
     string rowKey = str.tostring(time) + "_" + strikeDisp + "_" + pairCode
-    map.put(rowAuditMap, rowKey, f_rowJson(newIdx))
+    map.put(rowAuditMap, rowKey, f_singleRowWebhookJson(newIdx))
 
     if enableLogs
-        log.info("[SIGNAL_STORED] " + f_rowJson(newIdx))
+        log.info("[SIGNAL_STORED] " + f_singleRowWebhookJson(newIdx))
 
     newIdx
 
-bool barAllowed = not requireConf or barstate.isconfirmed
-bool dateMatch  = (istYmd == activeYmd)
-int  lastStoredIdx = -1
+bool barAllowed     = not requireConf or barstate.isconfirmed
+bool dateMatch      = (istYmd == activeYmd)
+int  lastStoredIdx  = -1
 bool newSignalAdded = false
 
 if enableMatch and dateMatch and inSessionWin and barAllowed
@@ -921,12 +914,16 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                     lastStoredIdx  := f_storeSignal(strikeDisp, pairCode, true, cLtpVal, pLtpVal, niftyLtp)
                     newSignalAdded := true
 
-string webhookPayload = f_buildFullWebhookJson(lastStoredIdx)
+// Row-wise webhook dispatch: fires one JSON payload per row
+int totalStoredRows = array.size(sigStrikeDisp)
+if enableWebhook and newSignalAdded and barAllowed and totalStoredRows > 0
+    if webhookAllRows
+        for i = 0 to totalStoredRows - 1
+            alert(f_singleRowWebhookJson(i), alert.freq_once_per_bar_close)
+    else if lastStoredIdx >= 0
+        alert(f_singleRowWebhookJson(lastStoredIdx), alert.freq_once_per_bar_close)
 
-if enableWebhook and newSignalAdded and barAllowed
-    alert(webhookPayload, alert.freq_once_per_bar_close)
-
-alertcondition(newSignalAdded and barAllowed, title="New Same-Time Row Webhook", message="Check alert() JSON payload for all stored rows.")
+alertcondition(newSignalAdded and barAllowed, title="New Same-Time Row Webhook", message="Row-wise metadata+row JSON webhook fired via alert().")
 
 // ─────────────────────────────────────────────────────────────
 // Reference Legend Table (Top Right) + 4 Signal Tables (12 cols)
@@ -949,7 +946,7 @@ f_renderLegend(table tbl, string tSize, int validCnt, int invalidCnt, int totalC
         table.cell(tbl, 2, 1, str.tostring(validCnt), text_color=color.white, bgcolor=validRowBg, text_size=tSize, text_halign=text.align_right)
 
         table.cell(tbl, 0, 2, "■",         text_color=color.red,    bgcolor=invalidRowBg,   text_size=tSize, text_halign=text.align_center)
-        table.cell(tbl, 1, 2, "NOT VALID", text_color=color.red,  bgcolor=invalidRowBg, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 1, 2, "NOT VALID", text_color=color.red,  bgcolor=invalidRowBg,   text_size=tSize, text_halign=text.align_left)
         table.cell(tbl, 2, 2, str.tostring(invalidCnt), text_color=color.white, bgcolor=invalidRowBg, text_size=tSize, text_halign=text.align_right)
 
         table.cell(tbl, 0, 3, "Σ",         text_color=color.aqua,   bgcolor=color.black,    text_size=tSize, text_halign=text.align_center)
@@ -979,7 +976,6 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, string tSize, s
     else
         string title = "P" + str.tostring(chunkIdx) + " (" + str.tostring(startIdx + 1) + "-" + str.tostring(endIdx) + ")" + hdrMeta
 
-        // Compact layout by default. Verbose mode inserts the two optional columns.
         int hCol = 0
         table.cell(tbl, hCol, 0, "#", text_color=color.white, bgcolor=color.black, text_size=tSize)
         hCol += 1
