@@ -1,8 +1,14 @@
 //@version=6
-indicator("Supertrend Same-Time Signals List + Webhook", overlay=true, max_bars_back=2000, max_lines_count=500)
+indicator("Supertrend Pair Monitor + Webhook", overlay=true, max_bars_back=2000, max_lines_count=500)
 
 // ⚠️ WEEKLY EXPIRY UPDATE REMINDER:
-// Expiry hardcoded as 261229 across all 32 symbols. Update as needed.
+// Expiry hardcoded as 261229 across all 16 CE + 16 PE symbols. Update as needed.
+
+// ─────────────────────────────────────────────────────────────
+// Display Configuration (kept at the top for quick access)
+// ─────────────────────────────────────────────────────────────
+grpDisplay = "Display Settings"
+showVerbose = input.bool(false, "Show Verbose Columns", tooltip="When enabled, also display Calc ST / Ticker OHLC and CE / PE columns.", group=grpDisplay)
 
 grpSt      = "Supertrend"
 Periods    = input.int(10, "ATR Period", minval=1, group=grpSt)
@@ -43,15 +49,23 @@ uniqueTsOnly  = input.bool(true, "Unique Timestamps Only (Nearest Strike)", grou
 requireConf   = input.bool(true, "Require Confirmed Bar", group=grpMatch)
 maxSignals    = input.int(50, "Max Signals Across 4 Tables", minval=1, maxval=50, group=grpMatch)
 
+grpValid      = "Row Validity & Reference Legend"
+validRuleOpt  = input.string("BUY Only", "Calc Strike XM Valid Rule", options=["BUY Only", "BUY / SB", "BUY / SB (No CARRY)"], group=grpValid)
+hideInvalid   = input.bool(false, "Hide Non-Valid Rows in Tables", group=grpValid)
+showLegendTbl = input.bool(true, "Show Valid/Invalid Reference Table", group=grpValid)
+validRowBg    = input.color(color.new(#0f3d1e, 15), "Valid Row Background", group=grpValid)
+invalidRowBg  = input.color(color.new(#3b1418, 25), "Non-Valid Row Background", group=grpValid)
+
 grpTbl      = "Table Display"
 showSecTime = input.bool(true, "Include Seconds in Timestamp", group=grpTbl)
 tblSizeOpt  = input.string("small", "Table Text Size", options=["tiny", "small", "normal"], group=grpTbl)
 showEmptyT  = input.bool(false, "Show Empty Slot Tables", group=grpTbl)
 
 grpHook         = "Webhook & Logging"
-enableWebhook   = input.bool(true, "Fire JSON Webhook via alert()", group=grpHook)
-webhookAllRows  = input.bool(false, "Include All Stored Rows in Payload", group=grpHook)
+enableWebhook   = input.bool(true, "Fire JSON Webhook via alert() (Row-Wise)", group=grpHook)
+webhookAllRows  = input.bool(false, "Fire All Stored Rows on New Signal", group=grpHook)
 webhookSourceId = input.string("TV_ST_SAME_TIME_V6", "Webhook Source Tag", group=grpHook)
+indicatorTitle  = input.string("Supertrend Pair Monitor + Webhook", "Indicator Title (Metadata)", group=grpHook)
 enableLogs      = input.bool(true, "Enable Pine Logs (info/warn/error)", group=grpHook)
 useFootprintApi = input.bool(false, "Read Footprint API (Footprint Charts Only)", group=grpHook)
 fpTicks         = input.int(100, "Footprint Ticks Per Row", minval=1, group=grpHook)
@@ -73,6 +87,9 @@ f_lastMarketDayTs(int refTs, string tz) =>
 f_ymdFromTs(int ts, string tz) =>
     year(ts, tz) * 10000 + month(ts, tz) * 100 + dayofmonth(ts, tz)
 
+f_ymdIsoFromTs(int ts, string tz) =>
+    str.format_time(ts, "yyyy-MM-dd", tz)
+
 f_numText(float v) =>
     na(v) ? "—" : str.tostring(v, format.mintick)
 
@@ -85,19 +102,28 @@ f_jsonEsc(string s) =>
     clean := str.replace_all(clean, "\"", "\\\"")
     '"' + clean + '"'
 
+f_jsonStrOrNull(string s) =>
+    (na(s) or str.length(str.trim(s)) == 0 or s == "—") ? "null" : f_jsonEsc(s)
+
+f_p1FieldName(int sessionYmd) =>
+    string ymdStr = na(sessionYmd) ? "20261224" : str.tostring(sessionYmd)
+    "p1_1_25_" + ymdStr + "_adv"
+
 f_txtSize(string s) =>
     s == "tiny" ? size.tiny : s == "normal" ? size.normal : size.small
 
-f_strikeIdx(int strike) =>
-    int idx = int((strike - 25000) / 100)
-    bool validStep = ((strike - 25000) % 100) == 0
+f_strikeIdx(int strike, string stepStr) =>
+    int step = stepStr == "100" ? 100 : 50
+    int idx = int((strike - 25000) / step)
+    bool validStep = ((strike - 25000) % step) == 0
     (validStep and idx >= 0 and idx <= 15) ? idx : -1
 
-f_nearestStrikeIdx(int targetStrike) =>
+f_nearestStrikeIdx(int targetStrike, string stepStr) =>
+    int step = stepStr == "100" ? 100 : 50
     int bestIdx  = 0
     int bestDiff = math.abs(25000 - targetStrike)
     for i = 1 to 15
-        int s    = 25000 + i * 100
+        int s    = 25000 + i * step
         int diff = math.abs(s - targetStrike)
         if diff < bestDiff
             bestDiff := diff
@@ -119,6 +145,16 @@ f_calcStrikeLabel(float spotVal, string pairCode, string stepStr) =>
         string side = pairCode == "CE_BUY+PE_SELL" ? "CE" : "PE"
         str.tostring(int(calcStk)) + "_" + side
 
+// Classic Floor Pivot Support 1 (S1) from the calculated strike signal candle.
+// sigOhlc format: TICKER OPEN/HIGH/LOW/CLOSE
+f_calcClassicS1(string sigOhlc) =>
+    string[] parts = str.split(sigOhlc, "/")
+    float highVal  = array.size(parts) > 1 ? str.tonumber(array.get(parts, 1)) : float(na)
+    float lowVal   = array.size(parts) > 2 ? str.tonumber(array.get(parts, 2)) : float(na)
+    float closeVal = array.size(parts) > 3 ? str.tonumber(array.get(parts, 3)) : float(na)
+    float pivot    = not na(highVal) and not na(lowVal) and not na(closeVal) ? (highVal + lowVal + closeVal) / 3.0 : float(na)
+    not na(pivot) and not na(highVal) ? (2.0 * pivot) - highVal : float(na)
+
 f_clampTick(float v) =>
     na(v) ? float(na) : math.max(v, syminfo.mintick)
 
@@ -139,37 +175,6 @@ f_safeMapClear(map<string, string> m, string reason, int sessionYmd) =>
 
 footprint fp = useFootprintApi ? request.footprint(fpTicks) : na
 
-f_footprintJson() =>
-    if not useFootprintApi or na(fp)
-        '{"enabled":false}'
-    else
-        volume_row[] fpRows = footprint.rows(fp)
-
-        // Retrieve footprint row objects.
-        volume_row pocRow = footprint.poc(fp)
-        volume_row vahRow = footprint.vah(fp)
-        volume_row valRow = footprint.val(fp)
-
-        // Convert row objects into numeric price levels.
-        float pocVal = na(pocRow) ? na : (volume_row.up_price(pocRow) + volume_row.down_price(pocRow)) / 2.0
-        float vahVal = na(vahRow) ? na : volume_row.up_price(vahRow)
-        float valVal = na(valRow) ? na : volume_row.down_price(valRow)
-
-        // Overall footprint metrics.
-        float totVol   = footprint.total_volume(fp)
-        float buyVol   = footprint.buy_volume(fp)
-        float sellVol  = footprint.sell_volume(fp)
-        float deltaVal = footprint.delta(fp)
-
-        '{"enabled":true,"row_count":' + str.tostring(array.size(fpRows)) +
-         ',"poc":' + f_jsonNum(pocVal) +
-         ',"vah":' + f_jsonNum(vahVal) +
-         ',"val":' + f_jsonNum(valVal) +
-         ',"total_volume":' + f_jsonNum(totVol) +
-         ',"buy_volume":' + f_jsonNum(buyVol) +
-         ',"sell_volume":' + f_jsonNum(sellVol) +
-         ',"delta":' + f_jsonNum(deltaVal) + '}'
-         
 f_xmCalcSupertrend(float src, float factor, int len) =>
     float atrVal = ta.atr(len)
     float ubRaw  = src + factor * atrVal
@@ -206,6 +211,9 @@ f_calcSupertrend(string legTag) =>
     var int   trDir        = 0
     var float prevC        = na
     var int   lastSigTime  = na
+    var float lastSigOpen  = na
+    var float lastSigHigh  = na
+    var float lastSigLow   = na
     var float lastSigClose = na
 
     float upRaw  = sNow - (Multiplier * aNow)
@@ -222,6 +230,9 @@ f_calcSupertrend(string legTag) =>
 
     if flipBuy or flipSell
         lastSigTime  := time
+        lastSigOpen  := open
+        lastSigHigh  := high
+        lastSigLow   := low
         lastSigClose := close
 
     upBand := upNow
@@ -312,11 +323,13 @@ f_calcSupertrend(string legTag) =>
         xmLastTp2   := f_clampTick(close - risk * xmTp2Mult)
         xmLastTp3   := f_clampTick(close - risk * xmTp3Mult)
 
+    string sigOhlc = syminfo.ticker + " " + f_numText(lastSigOpen) + "/" + f_numText(lastSigHigh) + "/" + f_numText(lastSigLow) + "/" + f_numText(lastSigClose)
+
     str.tostring(close, format.mintick) + "|" +
      str.tostring(flipBuy ? 1 : 0) + "|" +
      str.tostring(flipSell ? 1 : 0) + "|" +
      str.tostring(lastSigTime) + "|" +
-     str.tostring(lastSigClose, format.mintick) + "|" +
+     sigOhlc + "|" +
      xmLastType + "|" +
      str.tostring(xmLastTime) + "|" +
      str.tostring(xmLastEntry, format.mintick) + "|" +
@@ -329,44 +342,81 @@ f_calcSupertrend(string legTag) =>
 getStrikeData(simple string sym, simple string legTag) =>
     request.security(sym, timeframe.period, f_calcSupertrend(legTag), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
 
+f_optionSymbol(simple int strike, simple string optionSide) =>
+    "NSE:NIFTY261229" + optionSide + str.tostring(strike)
+
 // ─────────────────────────────────────────────────────────────
-// Spot + 16 CE / 16 PE Strikes (25000 to 26500)
+// Spot + 16 CE / 16 PE Strikes; spacing selected by calcStepOpt
 // ─────────────────────────────────────────────────────────────
 float niftyLtp = request.security(niftySym, timeframe.period, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
 
-string ce00_pack = getStrikeData("NSE:NIFTY261229C25000", "C25000")
-string ce01_pack = getStrikeData("NSE:NIFTY261229C25100", "C25100")
-string ce02_pack = getStrikeData("NSE:NIFTY261229C25200", "C25200")
-string ce03_pack = getStrikeData("NSE:NIFTY261229C25300", "C25300")
-string ce04_pack = getStrikeData("NSE:NIFTY261229C25400", "C25400")
-string ce05_pack = getStrikeData("NSE:NIFTY261229C25500", "C25500")
-string ce06_pack = getStrikeData("NSE:NIFTY261229C25600", "C25600")
-string ce07_pack = getStrikeData("NSE:NIFTY261229C25700", "C25700")
-string ce08_pack = getStrikeData("NSE:NIFTY261229C25800", "C25800")
-string ce09_pack = getStrikeData("NSE:NIFTY261229C25900", "C25900")
-string ce10_pack = getStrikeData("NSE:NIFTY261229C26000", "C26000")
-string ce11_pack = getStrikeData("NSE:NIFTY261229C26100", "C26100")
-string ce12_pack = getStrikeData("NSE:NIFTY261229C26200", "C26200")
-string ce13_pack = getStrikeData("NSE:NIFTY261229C26300", "C26300")
-string ce14_pack = getStrikeData("NSE:NIFTY261229C26400", "C26400")
-string ce15_pack = getStrikeData("NSE:NIFTY261229C26500", "C26500")
+int strikeStep = calcStepOpt == "100" ? 100 : 50
 
-string pe00_pack = getStrikeData("NSE:NIFTY261229P25000", "P25000")
-string pe01_pack = getStrikeData("NSE:NIFTY261229P25100", "P25100")
-string pe02_pack = getStrikeData("NSE:NIFTY261229P25200", "P25200")
-string pe03_pack = getStrikeData("NSE:NIFTY261229P25300", "P25300")
-string pe04_pack = getStrikeData("NSE:NIFTY261229P25400", "P25400")
-string pe05_pack = getStrikeData("NSE:NIFTY261229P25500", "P25500")
-string pe06_pack = getStrikeData("NSE:NIFTY261229P25600", "P25600")
-string pe07_pack = getStrikeData("NSE:NIFTY261229P25700", "P25700")
-string pe08_pack = getStrikeData("NSE:NIFTY261229P25800", "P25800")
-string pe09_pack = getStrikeData("NSE:NIFTY261229P25900", "P25900")
-string pe10_pack = getStrikeData("NSE:NIFTY261229P26000", "P26000")
-string pe11_pack = getStrikeData("NSE:NIFTY261229P26100", "P26100")
-string pe12_pack = getStrikeData("NSE:NIFTY261229P26200", "P26200")
-string pe13_pack = getStrikeData("NSE:NIFTY261229P26300", "P26300")
-string pe14_pack = getStrikeData("NSE:NIFTY261229P26400", "P26400")
-string pe15_pack = getStrikeData("NSE:NIFTY261229P26500", "P26500")
+int ce00_strike = 25000 + 0 * strikeStep
+string ce00_pack = getStrikeData(f_optionSymbol(ce00_strike, "C"), "C" + str.tostring(ce00_strike))
+int ce01_strike = 25000 + 1 * strikeStep
+string ce01_pack = getStrikeData(f_optionSymbol(ce01_strike, "C"), "C" + str.tostring(ce01_strike))
+int ce02_strike = 25000 + 2 * strikeStep
+string ce02_pack = getStrikeData(f_optionSymbol(ce02_strike, "C"), "C" + str.tostring(ce02_strike))
+int ce03_strike = 25000 + 3 * strikeStep
+string ce03_pack = getStrikeData(f_optionSymbol(ce03_strike, "C"), "C" + str.tostring(ce03_strike))
+int ce04_strike = 25000 + 4 * strikeStep
+string ce04_pack = getStrikeData(f_optionSymbol(ce04_strike, "C"), "C" + str.tostring(ce04_strike))
+int ce05_strike = 25000 + 5 * strikeStep
+string ce05_pack = getStrikeData(f_optionSymbol(ce05_strike, "C"), "C" + str.tostring(ce05_strike))
+int ce06_strike = 25000 + 6 * strikeStep
+string ce06_pack = getStrikeData(f_optionSymbol(ce06_strike, "C"), "C" + str.tostring(ce06_strike))
+int ce07_strike = 25000 + 7 * strikeStep
+string ce07_pack = getStrikeData(f_optionSymbol(ce07_strike, "C"), "C" + str.tostring(ce07_strike))
+int ce08_strike = 25000 + 8 * strikeStep
+string ce08_pack = getStrikeData(f_optionSymbol(ce08_strike, "C"), "C" + str.tostring(ce08_strike))
+int ce09_strike = 25000 + 9 * strikeStep
+string ce09_pack = getStrikeData(f_optionSymbol(ce09_strike, "C"), "C" + str.tostring(ce09_strike))
+int ce10_strike = 25000 + 10 * strikeStep
+string ce10_pack = getStrikeData(f_optionSymbol(ce10_strike, "C"), "C" + str.tostring(ce10_strike))
+int ce11_strike = 25000 + 11 * strikeStep
+string ce11_pack = getStrikeData(f_optionSymbol(ce11_strike, "C"), "C" + str.tostring(ce11_strike))
+int ce12_strike = 25000 + 12 * strikeStep
+string ce12_pack = getStrikeData(f_optionSymbol(ce12_strike, "C"), "C" + str.tostring(ce12_strike))
+int ce13_strike = 25000 + 13 * strikeStep
+string ce13_pack = getStrikeData(f_optionSymbol(ce13_strike, "C"), "C" + str.tostring(ce13_strike))
+int ce14_strike = 25000 + 14 * strikeStep
+string ce14_pack = getStrikeData(f_optionSymbol(ce14_strike, "C"), "C" + str.tostring(ce14_strike))
+int ce15_strike = 25000 + 15 * strikeStep
+string ce15_pack = getStrikeData(f_optionSymbol(ce15_strike, "C"), "C" + str.tostring(ce15_strike))
+
+int pe00_strike = 25000 + 0 * strikeStep
+string pe00_pack = getStrikeData(f_optionSymbol(pe00_strike, "P"), "P" + str.tostring(pe00_strike))
+int pe01_strike = 25000 + 1 * strikeStep
+string pe01_pack = getStrikeData(f_optionSymbol(pe01_strike, "P"), "P" + str.tostring(pe01_strike))
+int pe02_strike = 25000 + 2 * strikeStep
+string pe02_pack = getStrikeData(f_optionSymbol(pe02_strike, "P"), "P" + str.tostring(pe02_strike))
+int pe03_strike = 25000 + 3 * strikeStep
+string pe03_pack = getStrikeData(f_optionSymbol(pe03_strike, "P"), "P" + str.tostring(pe03_strike))
+int pe04_strike = 25000 + 4 * strikeStep
+string pe04_pack = getStrikeData(f_optionSymbol(pe04_strike, "P"), "P" + str.tostring(pe04_strike))
+int pe05_strike = 25000 + 5 * strikeStep
+string pe05_pack = getStrikeData(f_optionSymbol(pe05_strike, "P"), "P" + str.tostring(pe05_strike))
+int pe06_strike = 25000 + 6 * strikeStep
+string pe06_pack = getStrikeData(f_optionSymbol(pe06_strike, "P"), "P" + str.tostring(pe06_strike))
+int pe07_strike = 25000 + 7 * strikeStep
+string pe07_pack = getStrikeData(f_optionSymbol(pe07_strike, "P"), "P" + str.tostring(pe07_strike))
+int pe08_strike = 25000 + 8 * strikeStep
+string pe08_pack = getStrikeData(f_optionSymbol(pe08_strike, "P"), "P" + str.tostring(pe08_strike))
+int pe09_strike = 25000 + 9 * strikeStep
+string pe09_pack = getStrikeData(f_optionSymbol(pe09_strike, "P"), "P" + str.tostring(pe09_strike))
+int pe10_strike = 25000 + 10 * strikeStep
+string pe10_pack = getStrikeData(f_optionSymbol(pe10_strike, "P"), "P" + str.tostring(pe10_strike))
+int pe11_strike = 25000 + 11 * strikeStep
+string pe11_pack = getStrikeData(f_optionSymbol(pe11_strike, "P"), "P" + str.tostring(pe11_strike))
+int pe12_strike = 25000 + 12 * strikeStep
+string pe12_pack = getStrikeData(f_optionSymbol(pe12_strike, "P"), "P" + str.tostring(pe12_strike))
+int pe13_strike = 25000 + 13 * strikeStep
+string pe13_pack = getStrikeData(f_optionSymbol(pe13_strike, "P"), "P" + str.tostring(pe13_strike))
+int pe14_strike = 25000 + 14 * strikeStep
+string pe14_pack = getStrikeData(f_optionSymbol(pe14_strike, "P"), "P" + str.tostring(pe14_strike))
+int pe15_strike = 25000 + 15 * strikeStep
+string pe15_pack = getStrikeData(f_optionSymbol(pe15_strike, "P"), "P" + str.tostring(pe15_strike))
 
 f_parsePack(string pack) =>
     string[] f = not na(pack) ? str.split(pack, "|") : array.new_string()
@@ -374,7 +424,7 @@ f_parsePack(string pack) =>
     int    fb    = array.size(f) > 1  ? int(str.tonumber(array.get(f, 1))) : int(na)
     int    fs    = array.size(f) > 2  ? int(str.tonumber(array.get(f, 2))) : int(na)
     int    ts    = array.size(f) > 3  ? int(str.tonumber(array.get(f, 3))) : int(na)
-    float  fc    = array.size(f) > 4  ? str.tonumber(array.get(f, 4))  : float(na)
+    string ohlc  = array.size(f) > 4  ? array.get(f, 4) : "— —/—/—/—"
     string xmt   = array.size(f) > 5  ? array.get(f, 5) : "—"
     int    xmts  = array.size(f) > 6  ? int(str.tonumber(array.get(f, 6))) : int(na)
     float  xme   = array.size(f) > 7  ? str.tonumber(array.get(f, 7))  : float(na)
@@ -383,69 +433,69 @@ f_parsePack(string pack) =>
     float  xmt2  = array.size(f) > 10 ? str.tonumber(array.get(f, 10)) : float(na)
     float  xmt3  = array.size(f) > 11 ? str.tonumber(array.get(f, 11)) : float(na)
     string ltag  = array.size(f) > 12 ? array.get(f, 12) : "—"
-    [ltp, fb, fs, ts, fc, xmt, xmts, xme, xmsl, xmt1, xmt2, xmt3, ltag]
+    [ltp, fb, fs, ts, ohlc, xmt, xmts, xme, xmsl, xmt1, xmt2, xmt3, ltag]
 
-[ce00_ltp, ce00_fb, ce00_fs, ce00_ts, ce00_fc, ce00_xmt, ce00_xmts, ce00_xme, ce00_xmsl, ce00_xmt1, ce00_xmt2, ce00_xmt3, ce00_tag] = f_parsePack(ce00_pack)
-[ce01_ltp, ce01_fb, ce01_fs, ce01_ts, ce01_fc, ce01_xmt, ce01_xmts, ce01_xme, ce01_xmsl, ce01_xmt1, ce01_xmt2, ce01_xmt3, ce01_tag] = f_parsePack(ce01_pack)
-[ce02_ltp, ce02_fb, ce02_fs, ce02_ts, ce02_fc, ce02_xmt, ce02_xmts, ce02_xme, ce02_xmsl, ce02_xmt1, ce02_xmt2, ce02_xmt3, ce02_tag] = f_parsePack(ce02_pack)
-[ce03_ltp, ce03_fb, ce03_fs, ce03_ts, ce03_fc, ce03_xmt, ce03_xmts, ce03_xme, ce03_xmsl, ce03_xmt1, ce03_xmt2, ce03_xmt3, ce03_tag] = f_parsePack(ce03_pack)
-[ce04_ltp, ce04_fb, ce04_fs, ce04_ts, ce04_fc, ce04_xmt, ce04_xmts, ce04_xme, ce04_xmsl, ce04_xmt1, ce04_xmt2, ce04_xmt3, ce04_tag] = f_parsePack(ce04_pack)
-[ce05_ltp, ce05_fb, ce05_fs, ce05_ts, ce05_fc, ce05_xmt, ce05_xmts, ce05_xme, ce05_xmsl, ce05_xmt1, ce05_xmt2, ce05_xmt3, ce05_tag] = f_parsePack(ce05_pack)
-[ce06_ltp, ce06_fb, ce06_fs, ce06_ts, ce06_fc, ce06_xmt, ce06_xmts, ce06_xme, ce06_xmsl, ce06_xmt1, ce06_xmt2, ce06_xmt3, ce06_tag] = f_parsePack(ce06_pack)
-[ce07_ltp, ce07_fb, ce07_fs, ce07_ts, ce07_fc, ce07_xmt, ce07_xmts, ce07_xme, ce07_xmsl, ce07_xmt1, ce07_xmt2, ce07_xmt3, ce07_tag] = f_parsePack(ce07_pack)
-[ce08_ltp, ce08_fb, ce08_fs, ce08_ts, ce08_fc, ce08_xmt, ce08_xmts, ce08_xme, ce08_xmsl, ce08_xmt1, ce08_xmt2, ce08_xmt3, ce08_tag] = f_parsePack(ce08_pack)
-[ce09_ltp, ce09_fb, ce09_fs, ce09_ts, ce09_fc, ce09_xmt, ce09_xmts, ce09_xme, ce09_xmsl, ce09_xmt1, ce09_xmt2, ce09_xmt3, ce09_tag] = f_parsePack(ce09_pack)
-[ce10_ltp, ce10_fb, ce10_fs, ce10_ts, ce10_fc, ce10_xmt, ce10_xmts, ce10_xme, ce10_xmsl, ce10_xmt1, ce10_xmt2, ce10_xmt3, ce10_tag] = f_parsePack(ce10_pack)
-[ce11_ltp, ce11_fb, ce11_fs, ce11_ts, ce11_fc, ce11_xmt, ce11_xmts, ce11_xme, ce11_xmsl, ce11_xmt1, ce11_xmt2, ce11_xmt3, ce11_tag] = f_parsePack(ce11_pack)
-[ce12_ltp, ce12_fb, ce12_fs, ce12_ts, ce12_fc, ce12_xmt, ce12_xmts, ce12_xme, ce12_xmsl, ce12_xmt1, ce12_xmt2, ce12_xmt3, ce12_tag] = f_parsePack(ce12_pack)
-[ce13_ltp, ce13_fb, ce13_fs, ce13_ts, ce13_fc, ce13_xmt, ce13_xmts, ce13_xme, ce13_xmsl, ce13_xmt1, ce13_xmt2, ce13_xmt3, ce13_tag] = f_parsePack(ce13_pack)
-[ce14_ltp, ce14_fb, ce14_fs, ce14_ts, ce14_fc, ce14_xmt, ce14_xmts, ce14_xme, ce14_xmsl, ce14_xmt1, ce14_xmt2, ce14_xmt3, ce14_tag] = f_parsePack(ce14_pack)
-[ce15_ltp, ce15_fb, ce15_fs, ce15_ts, ce15_fc, ce15_xmt, ce15_xmts, ce15_xme, ce15_xmsl, ce15_xmt1, ce15_xmt2, ce15_xmt3, ce15_tag] = f_parsePack(ce15_pack)
+[ce00_ltp, ce00_fb, ce00_fs, ce00_ts, ce00_ohlc, ce00_xmt, ce00_xmts, ce00_xme, ce00_xmsl, ce00_xmt1, ce00_xmt2, ce00_xmt3, ce00_tag] = f_parsePack(ce00_pack)
+[ce01_ltp, ce01_fb, ce01_fs, ce01_ts, ce01_ohlc, ce01_xmt, ce01_xmts, ce01_xme, ce01_xmsl, ce01_xmt1, ce01_xmt2, ce01_xmt3, ce01_tag] = f_parsePack(ce01_pack)
+[ce02_ltp, ce02_fb, ce02_fs, ce02_ts, ce02_ohlc, ce02_xmt, ce02_xmts, ce02_xme, ce02_xmsl, ce02_xmt1, ce02_xmt2, ce02_xmt3, ce02_tag] = f_parsePack(ce02_pack)
+[ce03_ltp, ce03_fb, ce03_fs, ce03_ts, ce03_ohlc, ce03_xmt, ce03_xmts, ce03_xme, ce03_xmsl, ce03_xmt1, ce03_xmt2, ce03_xmt3, ce03_tag] = f_parsePack(ce03_pack)
+[ce04_ltp, ce04_fb, ce04_fs, ce04_ts, ce04_ohlc, ce04_xmt, ce04_xmts, ce04_xme, ce04_xmsl, ce04_xmt1, ce04_xmt2, ce04_xmt3, ce04_tag] = f_parsePack(ce04_pack)
+[ce05_ltp, ce05_fb, ce05_fs, ce05_ts, ce05_ohlc, ce05_xmt, ce05_xmts, ce05_xme, ce05_xmsl, ce05_xmt1, ce05_xmt2, ce05_xmt3, ce05_tag] = f_parsePack(ce05_pack)
+[ce06_ltp, ce06_fb, ce06_fs, ce06_ts, ce06_ohlc, ce06_xmt, ce06_xmts, ce06_xme, ce06_xmsl, ce06_xmt1, ce06_xmt2, ce06_xmt3, ce06_tag] = f_parsePack(ce06_pack)
+[ce07_ltp, ce07_fb, ce07_fs, ce07_ts, ce07_ohlc, ce07_xmt, ce07_xmts, ce07_xme, ce07_xmsl, ce07_xmt1, ce07_xmt2, ce07_xmt3, ce07_tag] = f_parsePack(ce07_pack)
+[ce08_ltp, ce08_fb, ce08_fs, ce08_ts, ce08_ohlc, ce08_xmt, ce08_xmts, ce08_xme, ce08_xmsl, ce08_xmt1, ce08_xmt2, ce08_xmt3, ce08_tag] = f_parsePack(ce08_pack)
+[ce09_ltp, ce09_fb, ce09_fs, ce09_ts, ce09_ohlc, ce09_xmt, ce09_xmts, ce09_xme, ce09_xmsl, ce09_xmt1, ce09_xmt2, ce09_xmt3, ce09_tag] = f_parsePack(ce09_pack)
+[ce10_ltp, ce10_fb, ce10_fs, ce10_ts, ce10_ohlc, ce10_xmt, ce10_xmts, ce10_xme, ce10_xmsl, ce10_xmt1, ce10_xmt2, ce10_xmt3, ce10_tag] = f_parsePack(ce10_pack)
+[ce11_ltp, ce11_fb, ce11_fs, ce11_ts, ce11_ohlc, ce11_xmt, ce11_xmts, ce11_xme, ce11_xmsl, ce11_xmt1, ce11_xmt2, ce11_xmt3, ce11_tag] = f_parsePack(ce11_pack)
+[ce12_ltp, ce12_fb, ce12_fs, ce12_ts, ce12_ohlc, ce12_xmt, ce12_xmts, ce12_xme, ce12_xmsl, ce12_xmt1, ce12_xmt2, ce12_xmt3, ce12_tag] = f_parsePack(ce12_pack)
+[ce13_ltp, ce13_fb, ce13_fs, ce13_ts, ce13_ohlc, ce13_xmt, ce13_xmts, ce13_xme, ce13_xmsl, ce13_xmt1, ce13_xmt2, ce13_xmt3, ce13_tag] = f_parsePack(ce13_pack)
+[ce14_ltp, ce14_fb, ce14_fs, ce14_ts, ce14_ohlc, ce14_xmt, ce14_xmts, ce14_xme, ce14_xmsl, ce14_xmt1, ce14_xmt2, ce14_xmt3, ce14_tag] = f_parsePack(ce14_pack)
+[ce15_ltp, ce15_fb, ce15_fs, ce15_ts, ce15_ohlc, ce15_xmt, ce15_xmts, ce15_xme, ce15_xmsl, ce15_xmt1, ce15_xmt2, ce15_xmt3, ce15_tag] = f_parsePack(ce15_pack)
 
-[pe00_ltp, pe00_fb, pe00_fs, pe00_ts, pe00_fc, pe00_xmt, pe00_xmts, pe00_xme, pe00_xmsl, pe00_xmt1, pe00_xmt2, pe00_xmt3, pe00_tag] = f_parsePack(pe00_pack)
-[pe01_ltp, pe01_fb, pe01_fs, pe01_ts, pe01_fc, pe01_xmt, pe01_xmts, pe01_xme, pe01_xmsl, pe01_xmt1, pe01_xmt2, pe01_xmt3, pe01_tag] = f_parsePack(pe01_pack)
-[pe02_ltp, pe02_fb, pe02_fs, pe02_ts, pe02_fc, pe02_xmt, pe02_xmts, pe02_xme, pe02_xmsl, pe02_xmt1, pe02_xmt2, pe02_xmt3, pe02_tag] = f_parsePack(pe02_pack)
-[pe03_ltp, pe03_fb, pe03_fs, pe03_ts, pe03_fc, pe03_xmt, pe03_xmts, pe03_xme, pe03_xmsl, pe03_xmt1, pe03_xmt2, pe03_xmt3, pe03_tag] = f_parsePack(pe03_pack)
-[pe04_ltp, pe04_fb, pe04_fs, pe04_ts, pe04_fc, pe04_xmt, pe04_xmts, pe04_xme, pe04_xmsl, pe04_xmt1, pe04_xmt2, pe04_xmt3, pe04_tag] = f_parsePack(pe04_pack)
-[pe05_ltp, pe05_fb, pe05_fs, pe05_ts, pe05_fc, pe05_xmt, pe05_xmts, pe05_xme, pe05_xmsl, pe05_xmt1, pe05_xmt2, pe05_xmt3, pe05_tag] = f_parsePack(pe05_pack)
-[pe06_ltp, pe06_fb, pe06_fs, pe06_ts, pe06_fc, pe06_xmt, pe06_xmts, pe06_xme, pe06_xmsl, pe06_xmt1, pe06_xmt2, pe06_xmt3, pe06_tag] = f_parsePack(pe06_pack)
-[pe07_ltp, pe07_fb, pe07_fs, pe07_ts, pe07_fc, pe07_xmt, pe07_xmts, pe07_xme, pe07_xmsl, pe07_xmt1, pe07_xmt2, pe07_xmt3, pe07_tag] = f_parsePack(pe07_pack)
-[pe08_ltp, pe08_fb, pe08_fs, pe08_ts, pe08_fc, pe08_xmt, pe08_xmts, pe08_xme, pe08_xmsl, pe08_xmt1, pe08_xmt2, pe08_xmt3, pe08_tag] = f_parsePack(pe08_pack)
-[pe09_ltp, pe09_fb, pe09_fs, pe09_ts, pe09_fc, pe09_xmt, pe09_xmts, pe09_xme, pe09_xmsl, pe09_xmt1, pe09_xmt2, pe09_xmt3, pe09_tag] = f_parsePack(pe09_pack)
-[pe10_ltp, pe10_fb, pe10_fs, pe10_ts, pe10_fc, pe10_xmt, pe10_xmts, pe10_xme, pe10_xmsl, pe10_xmt1, pe10_xmt2, pe10_xmt3, pe10_tag] = f_parsePack(pe10_pack)
-[pe11_ltp, pe11_fb, pe11_fs, pe11_ts, pe11_fc, pe11_xmt, pe11_xmts, pe11_xme, pe11_xmsl, pe11_xmt1, pe11_xmt2, pe11_xmt3, pe11_tag] = f_parsePack(pe11_pack)
-[pe12_ltp, pe12_fb, pe12_fs, pe12_ts, pe12_fc, pe12_xmt, pe12_xmts, pe12_xme, pe12_xmsl, pe12_xmt1, pe12_xmt2, pe12_xmt3, pe12_tag] = f_parsePack(pe12_pack)
-[pe13_ltp, pe13_fb, pe13_fs, pe13_ts, pe13_fc, pe13_xmt, pe13_xmts, pe13_xme, pe13_xmsl, pe13_xmt1, pe13_xmt2, pe13_xmt3, pe13_tag] = f_parsePack(pe13_pack)
-[pe14_ltp, pe14_fb, pe14_fs, pe14_ts, pe14_fc, pe14_xmt, pe14_xmts, pe14_xme, pe14_xmsl, pe14_xmt1, pe14_xmt2, pe14_xmt3, pe14_tag] = f_parsePack(pe14_pack)
-[pe15_ltp, pe15_fb, pe15_fs, pe15_ts, pe15_fc, pe15_xmt, pe15_xmts, pe15_xme, pe15_xmsl, pe15_xmt1, pe15_xmt2, pe15_xmt3, pe15_tag] = f_parsePack(pe15_pack)
+[pe00_ltp, pe00_fb, pe00_fs, pe00_ts, pe00_ohlc, pe00_xmt, pe00_xmts, pe00_xme, pe00_xmsl, pe00_xmt1, pe00_xmt2, pe00_xmt3, pe00_tag] = f_parsePack(pe00_pack)
+[pe01_ltp, pe01_fb, pe01_fs, pe01_ts, pe01_ohlc, pe01_xmt, pe01_xmts, pe01_xme, pe01_xmsl, pe01_xmt1, pe01_xmt2, pe01_xmt3, pe01_tag] = f_parsePack(pe01_pack)
+[pe02_ltp, pe02_fb, pe02_fs, pe02_ts, pe02_ohlc, pe02_xmt, pe02_xmts, pe02_xme, pe02_xmsl, pe02_xmt1, pe02_xmt2, pe02_xmt3, pe02_tag] = f_parsePack(pe02_pack)
+[pe03_ltp, pe03_fb, pe03_fs, pe03_ts, pe03_ohlc, pe03_xmt, pe03_xmts, pe03_xme, pe03_xmsl, pe03_xmt1, pe03_xmt2, pe03_xmt3, pe03_tag] = f_parsePack(pe03_pack)
+[pe04_ltp, pe04_fb, pe04_fs, pe04_ts, pe04_ohlc, pe04_xmt, pe04_xmts, pe04_xme, pe04_xmsl, pe04_xmt1, pe04_xmt2, pe04_xmt3, pe04_tag] = f_parsePack(pe04_pack)
+[pe05_ltp, pe05_fb, pe05_fs, pe05_ts, pe05_ohlc, pe05_xmt, pe05_xmts, pe05_xme, pe05_xmsl, pe05_xmt1, pe05_xmt2, pe05_xmt3, pe05_tag] = f_parsePack(pe05_pack)
+[pe06_ltp, pe06_fb, pe06_fs, pe06_ts, pe06_ohlc, pe06_xmt, pe06_xmts, pe06_xme, pe06_xmsl, pe06_xmt1, pe06_xmt2, pe06_xmt3, pe06_tag] = f_parsePack(pe06_pack)
+[pe07_ltp, pe07_fb, pe07_fs, pe07_ts, pe07_ohlc, pe07_xmt, pe07_xmts, pe07_xme, pe07_xmsl, pe07_xmt1, pe07_xmt2, pe07_xmt3, pe07_tag] = f_parsePack(pe07_pack)
+[pe08_ltp, pe08_fb, pe08_fs, pe08_ts, pe08_ohlc, pe08_xmt, pe08_xmts, pe08_xme, pe08_xmsl, pe08_xmt1, pe08_xmt2, pe08_xmt3, pe08_tag] = f_parsePack(pe08_pack)
+[pe09_ltp, pe09_fb, pe09_fs, pe09_ts, pe09_ohlc, pe09_xmt, pe09_xmts, pe09_xme, pe09_xmsl, pe09_xmt1, pe09_xmt2, pe09_xmt3, pe09_tag] = f_parsePack(pe09_pack)
+[pe10_ltp, pe10_fb, pe10_fs, pe10_ts, pe10_ohlc, pe10_xmt, pe10_xmts, pe10_xme, pe10_xmsl, pe10_xmt1, pe10_xmt2, pe10_xmt3, pe10_tag] = f_parsePack(pe10_pack)
+[pe11_ltp, pe11_fb, pe11_fs, pe11_ts, pe11_ohlc, pe11_xmt, pe11_xmts, pe11_xme, pe11_xmsl, pe11_xmt1, pe11_xmt2, pe11_xmt3, pe11_tag] = f_parsePack(pe11_pack)
+[pe12_ltp, pe12_fb, pe12_fs, pe12_ts, pe12_ohlc, pe12_xmt, pe12_xmts, pe12_xme, pe12_xmsl, pe12_xmt1, pe12_xmt2, pe12_xmt3, pe12_tag] = f_parsePack(pe12_pack)
+[pe13_ltp, pe13_fb, pe13_fs, pe13_ts, pe13_ohlc, pe13_xmt, pe13_xmts, pe13_xme, pe13_xmsl, pe13_xmt1, pe13_xmt2, pe13_xmt3, pe13_tag] = f_parsePack(pe13_pack)
+[pe14_ltp, pe14_fb, pe14_fs, pe14_ts, pe14_ohlc, pe14_xmt, pe14_xmts, pe14_xme, pe14_xmsl, pe14_xmt1, pe14_xmt2, pe14_xmt3, pe14_tag] = f_parsePack(pe14_pack)
+[pe15_ltp, pe15_fb, pe15_fs, pe15_ts, pe15_ohlc, pe15_xmt, pe15_xmts, pe15_xme, pe15_xmsl, pe15_xmt1, pe15_xmt2, pe15_xmt3, pe15_tag] = f_parsePack(pe15_pack)
 
-ceLtpArr    = array.from(ce00_ltp, ce01_ltp, ce02_ltp, ce03_ltp, ce04_ltp, ce05_ltp, ce06_ltp, ce07_ltp, ce08_ltp, ce09_ltp, ce10_ltp, ce11_ltp, ce12_ltp, ce13_ltp, ce14_ltp, ce15_ltp)
-ceFbArr     = array.from(ce00_fb,  ce01_fb,  ce02_fb,  ce03_fb,  ce04_fb,  ce05_fb,  ce06_fb,  ce07_fb,  ce08_fb,  ce09_fb,  ce10_fb,  ce11_fb,  ce12_fb,  ce13_fb,  ce14_fb,  ce15_fb)
-ceFsArr     = array.from(ce00_fs,  ce01_fs,  ce02_fs,  ce03_fs,  ce04_fs,  ce05_fs,  ce06_fs,  ce07_fs,  ce08_fs,  ce09_fs,  ce10_fs,  ce11_fs,  ce12_fs,  ce13_fs,  ce14_fs,  ce15_fs)
-ceTsArr     = array.from(ce00_ts,  ce01_ts,  ce02_ts,  ce03_ts,  ce04_ts,  ce05_ts,  ce06_ts,  ce07_ts,  ce08_ts,  ce09_ts,  ce10_ts,  ce11_ts,  ce12_ts,  ce13_ts,  ce14_ts,  ce15_ts)
-ceSigClsArr = array.from(ce00_fc,  ce01_fc,  ce02_fc,  ce03_fc,  ce04_fc,  ce05_fc,  ce06_fc,  ce07_fc,  ce08_fc,  ce09_fc,  ce10_fc,  ce11_fc,  ce12_fc,  ce13_fc,  ce14_fc,  ce15_fc)
-ceXmTypeArr = array.from(ce00_xmt, ce01_xmt, ce02_xmt, ce03_xmt, ce04_xmt, ce05_xmt, ce06_xmt, ce07_xmt, ce08_xmt, ce09_xmt, ce10_xmt, ce11_xmt, ce12_xmt, ce13_xmt, ce14_xmt, ce15_xmt)
-ceXmTsArr   = array.from(ce00_xmts,ce01_xmts,ce02_xmts,ce03_xmts,ce04_xmts,ce05_xmts,ce06_xmts,ce07_xmts,ce08_xmts,ce09_xmts,ce10_xmts,ce11_xmts,ce12_xmts,ce13_xmts,ce14_xmts,ce15_xmts)
-ceXmEntArr  = array.from(ce00_xme, ce01_xme, ce02_xme, ce03_xme, ce04_xme, ce05_xme, ce06_xme, ce07_xme, ce08_xme, ce09_xme, ce10_xme, ce11_xme, ce12_xme, ce13_xme, ce14_xme, ce15_xme)
-ceXmSlArr   = array.from(ce00_xmsl,ce01_xmsl,ce02_xmsl,ce03_xmsl,ce04_xmsl,ce05_xmsl,ce06_xmsl,ce07_xmsl,ce08_xmsl,ce09_xmsl,ce10_xmsl,ce11_xmsl,ce12_xmsl,ce13_xmsl,ce14_xmsl,ce15_xmsl)
-ceXmTp1Arr  = array.from(ce00_xmt1,ce01_xmt1,ce02_xmt1,ce03_xmt1,ce04_xmt1,ce05_xmt1,ce06_xmt1,ce07_xmt1,ce08_xmt1,ce09_xmt1,ce10_xmt1,ce11_xmt1,ce12_xmt1,ce13_xmt1,ce14_xmt1,ce15_xmt1)
-ceXmTp2Arr  = array.from(ce00_xmt2,ce01_xmt2,ce02_xmt2,ce03_xmt2,ce04_xmt2,ce05_xmt2,ce06_xmt2,ce07_xmt2,ce08_xmt2,ce09_xmt2,ce10_xmt2,ce11_xmt2,ce12_xmt2,ce13_xmt2,ce14_xmt2,ce15_xmt2)
-ceXmTp3Arr  = array.from(ce00_xmt3,ce01_xmt3,ce02_xmt3,ce03_xmt3,ce04_xmt3,ce05_xmt3,ce06_xmt3,ce07_xmt3,ce08_xmt3,ce09_xmt3,ce10_xmt3,ce11_xmt3,ce12_xmt3,ce13_xmt3,ce14_xmt3,ce15_xmt3)
-ceTagArr    = array.from(ce00_tag, ce01_tag, ce02_tag, ce03_tag, ce04_tag, ce05_tag, ce06_tag, ce07_tag, ce08_tag, ce09_tag, ce10_tag, ce11_tag, ce12_tag, ce13_tag, ce14_tag, ce15_tag)
+ceLtpArr     = array.from(ce00_ltp,  ce01_ltp,  ce02_ltp,  ce03_ltp,  ce04_ltp,  ce05_ltp,  ce06_ltp,  ce07_ltp,  ce08_ltp,  ce09_ltp,  ce10_ltp,  ce11_ltp,  ce12_ltp,  ce13_ltp,  ce14_ltp,  ce15_ltp)
+ceFbArr      = array.from(ce00_fb,   ce01_fb,   ce02_fb,   ce03_fb,   ce04_fb,   ce05_fb,   ce06_fb,   ce07_fb,   ce08_fb,   ce09_fb,   ce10_fb,   ce11_fb,   ce12_fb,   ce13_fb,   ce14_fb,   ce15_fb)
+ceFsArr      = array.from(ce00_fs,   ce01_fs,   ce02_fs,   ce03_fs,   ce04_fs,   ce05_fs,   ce06_fs,   ce07_fs,   ce08_fs,   ce09_fs,   ce10_fs,   ce11_fs,   ce12_fs,   ce13_fs,   ce14_fs,   ce15_fs)
+ceTsArr      = array.from(ce00_ts,   ce01_ts,   ce02_ts,   ce03_ts,   ce04_ts,   ce05_ts,   ce06_ts,   ce07_ts,   ce08_ts,   ce09_ts,   ce10_ts,   ce11_ts,   ce12_ts,   ce13_ts,   ce14_ts,   ce15_ts)
+ceSigOhlcArr = array.from(ce00_ohlc, ce01_ohlc, ce02_ohlc, ce03_ohlc, ce04_ohlc, ce05_ohlc, ce06_ohlc, ce07_ohlc, ce08_ohlc, ce09_ohlc, ce10_ohlc, ce11_ohlc, ce12_ohlc, ce13_ohlc, ce14_ohlc, ce15_ohlc)
+ceXmTypeArr  = array.from(ce00_xmt,  ce01_xmt,  ce02_xmt,  ce03_xmt,  ce04_xmt,  ce05_xmt,  ce06_xmt,  ce07_xmt,  ce08_xmt,  ce09_xmt,  ce10_xmt,  ce11_xmt,  ce12_xmt,  ce13_xmt,  ce14_xmt,  ce15_xmt)
+ceXmTsArr    = array.from(ce00_xmts, ce01_xmts, ce02_xmts, ce03_xmts, ce04_xmts, ce05_xmts, ce06_xmts, ce07_xmts, ce08_xmts, ce09_xmts, ce10_xmts, ce11_xmts, ce12_xmts, ce13_xmts, ce14_xmts, ce15_xmts)
+ceXmEntArr   = array.from(ce00_xme,  ce01_xme,  ce02_xme,  ce03_xme,  ce04_xme,  ce05_xme,  ce06_xme,  ce07_xme,  ce08_xme,  ce09_xme,  ce10_xme,  ce11_xme,  ce12_xme,  ce13_xme,  ce14_xme,  ce15_xme)
+ceXmSlArr    = array.from(ce00_xmsl, ce01_xmsl, ce02_xmsl, ce03_xmsl, ce04_xmsl, ce05_xmsl, ce06_xmsl, ce07_xmsl, ce08_xmsl, ce09_xmsl, ce10_xmsl, ce11_xmsl, ce12_xmsl, ce13_xmsl, ce14_xmsl, ce15_xmsl)
+ceXmTp1Arr   = array.from(ce00_xmt1, ce01_xmt1, ce02_xmt1, ce03_xmt1, ce04_xmt1, ce05_xmt1, ce06_xmt1, ce07_xmt1, ce08_xmt1, ce09_xmt1, ce10_xmt1, ce11_xmt1, ce12_xmt1, ce13_xmt1, ce14_xmt1, ce15_xmt1)
+ceXmTp2Arr   = array.from(ce00_xmt2, ce01_xmt2, ce02_xmt2, ce03_xmt2, ce04_xmt2, ce05_xmt2, ce06_xmt2, ce07_xmt2, ce08_xmt2, ce09_xmt2, ce10_xmt2, ce11_xmt2, ce12_xmt2, ce13_xmt2, ce14_xmt2, ce15_xmt2)
+ceXmTp3Arr   = array.from(ce00_xmt3, ce01_xmt3, ce02_xmt3, ce03_xmt3, ce04_xmt3, ce05_xmt3, ce06_xmt3, ce07_xmt3, ce08_xmt3, ce09_xmt3, ce10_xmt3, ce11_xmt3, ce12_xmt3, ce13_xmt3, ce14_xmt3, ce15_xmt3)
+ceTagArr     = array.from(ce00_tag,  ce01_tag,  ce02_tag,  ce03_tag,  ce04_tag,  ce05_tag,  ce06_tag,  ce07_tag,  ce08_tag,  ce09_tag,  ce10_tag,  ce11_tag,  ce12_tag,  ce13_tag,  ce14_tag,  ce15_tag)
 
-peLtpArr    = array.from(pe00_ltp, pe01_ltp, pe02_ltp, pe03_ltp, pe04_ltp, pe05_ltp, pe06_ltp, pe07_ltp, pe08_ltp, pe09_ltp, pe10_ltp, pe11_ltp, pe12_ltp, pe13_ltp, pe14_ltp, pe15_ltp)
-peFbArr     = array.from(pe00_fb,  pe01_fb,  pe02_fb,  pe03_fb,  pe04_fb,  pe05_fb,  pe06_fb,  pe07_fb,  pe08_fb,  pe09_fb,  pe10_fb,  pe11_fb,  pe12_fb,  pe13_fb,  pe14_fb,  pe15_fb)
-peFsArr     = array.from(pe00_fs,  pe01_fs,  pe02_fs,  pe03_fs,  pe04_fs,  pe05_fs,  pe06_fs,  pe07_fs,  pe08_fs,  pe09_fs,  pe10_fs,  pe11_fs,  pe12_fs,  pe13_fs,  pe14_fs,  pe15_fs)
-peTsArr     = array.from(pe00_ts,  pe01_ts,  pe02_ts,  pe03_ts,  pe04_ts,  pe05_ts,  pe06_ts,  pe07_ts,  pe08_ts,  pe09_ts,  pe10_ts,  pe11_ts,  pe12_ts,  pe13_ts,  pe14_ts,  pe15_ts)
-peSigClsArr = array.from(pe00_fc,  pe01_fc,  pe02_fc,  pe03_fc,  pe04_fc,  pe05_fc,  pe06_fc,  pe07_fc,  pe08_fc,  pe09_fc,  pe10_fc,  pe11_fc,  pe12_fc,  pe13_fc,  pe14_fc,  pe15_fc)
-peXmTypeArr = array.from(pe00_xmt, pe01_xmt, pe02_xmt, pe03_xmt, pe04_xmt, pe05_xmt, pe06_xmt, pe07_xmt, pe08_xmt, pe09_xmt, pe10_xmt, pe11_xmt, pe12_xmt, pe13_xmt, pe14_xmt, pe15_xmt)
-peXmTsArr   = array.from(pe00_xmts,pe01_xmts,pe02_xmts,pe03_xmts,pe04_xmts,pe05_xmts,pe06_xmts,pe07_xmts,pe08_xmts,pe09_xmts,pe10_xmts,pe11_xmts,pe12_xmts,pe13_xmts,pe14_xmts,pe15_xmts)
-peXmEntArr  = array.from(pe00_xme, pe01_xme, pe02_xme, pe03_xme, pe04_xme, pe05_xme, pe06_xme, pe07_xme, pe08_xme, pe09_xme, pe10_xme, pe11_xme, pe12_xme, pe13_xme, pe14_xme, pe15_xme)
-peXmSlArr   = array.from(pe00_xmsl,pe01_xmsl,pe02_xmsl,pe03_xmsl,pe04_xmsl,pe05_xmsl,pe06_xmsl,pe07_xmsl,pe08_xmsl,pe09_xmsl,pe10_xmsl,pe11_xmsl,pe12_xmsl,pe13_xmsl,pe14_xmsl,pe15_xmsl)
-peXmTp1Arr  = array.from(pe00_xmt1,pe01_xmt1,pe02_xmt1,pe03_xmt1,pe04_xmt1,pe05_xmt1,pe06_xmt1,pe07_xmt1,pe08_xmt1,pe09_xmt1,pe10_xmt1,pe11_xmt1,pe12_xmt1,pe13_xmt1,pe14_xmt1,pe15_xmt1)
-peXmTp2Arr  = array.from(pe00_xmt2,pe01_xmt2,pe02_xmt2,pe03_xmt2,pe04_xmt2,pe05_xmt2,pe06_xmt2,pe07_xmt2,pe08_xmt2,pe09_xmt2,pe10_xmt2,pe11_xmt2,pe12_xmt2,pe13_xmt2,pe14_xmt2,pe15_xmt2)
-peXmTp3Arr  = array.from(pe00_xmt3,pe01_xmt3,pe02_xmt3,pe03_xmt3,pe04_xmt3,pe05_xmt3,pe06_xmt3,pe07_xmt3,pe08_xmt3,pe09_xmt3,pe10_xmt3,pe11_xmt3,pe12_xmt3,pe13_xmt3,pe14_xmt3,pe15_xmt3)
-peTagArr    = array.from(pe00_tag, pe01_tag, pe02_tag, pe03_tag, pe04_tag, pe05_tag, pe06_tag, pe07_tag, pe08_tag, pe09_tag, pe10_tag, pe11_tag, pe12_tag, pe13_tag, pe14_tag, pe15_tag)
+peLtpArr     = array.from(pe00_ltp,  pe01_ltp,  pe02_ltp,  pe03_ltp,  pe04_ltp,  pe05_ltp,  pe06_ltp,  pe07_ltp,  pe08_ltp,  pe09_ltp,  pe10_ltp,  pe11_ltp,  pe12_ltp,  pe13_ltp,  pe14_ltp,  pe15_ltp)
+peFbArr      = array.from(pe00_fb,   pe01_fb,   pe02_fb,   pe03_fb,   pe04_fb,   pe05_fb,   pe06_fb,   pe07_fb,   pe08_fb,   pe09_fb,   pe10_fb,   pe11_fb,   pe12_fb,   pe13_fb,   pe14_fb,   pe15_fb)
+peFsArr      = array.from(pe00_fs,   pe01_fs,   pe02_fs,   pe03_fs,   pe04_fs,   pe05_fs,   pe06_fs,   pe07_fs,   pe08_fs,   pe09_fs,   pe10_fs,   pe11_fs,   pe12_fs,   pe13_fs,   pe14_fs,   pe15_fs)
+peTsArr      = array.from(pe00_ts,   pe01_ts,   pe02_ts,   pe03_ts,   pe04_ts,   pe05_ts,   pe06_ts,   pe07_ts,   pe08_ts,   pe09_ts,   pe10_ts,   pe11_ts,   pe12_ts,   pe13_ts,   pe14_ts,   pe15_ts)
+peSigOhlcArr = array.from(pe00_ohlc, pe01_ohlc, pe02_ohlc, pe03_ohlc, pe04_ohlc, pe05_ohlc, pe06_ohlc, pe07_ohlc, pe08_ohlc, pe09_ohlc, pe10_ohlc, pe11_ohlc, pe12_ohlc, pe13_ohlc, pe14_ohlc, pe15_ohlc)
+peXmTypeArr  = array.from(pe00_xmt,  pe01_xmt,  pe02_xmt,  pe03_xmt,  pe04_xmt,  pe05_xmt,  pe06_xmt,  pe07_xmt,  pe08_xmt,  pe09_xmt,  pe10_xmt,  pe11_xmt,  pe12_xmt,  pe13_xmt,  pe14_xmt,  pe15_xmt)
+peXmTsArr    = array.from(pe00_xmts, pe01_xmts, pe02_xmts, pe03_xmts, pe04_xmts, pe05_xmts, pe06_xmts, pe07_xmts, pe08_xmts, pe09_xmts, pe10_xmts, pe11_xmts, pe12_xmts, pe13_xmts, pe14_xmts, pe15_xmts)
+peXmEntArr   = array.from(pe00_xme,  pe01_xme,  pe02_xme,  pe03_xme,  pe04_xme,  pe05_xme,  pe06_xme,  pe07_xme,  pe08_xme,  pe09_xme,  pe10_xme,  pe11_xme,  pe12_xme,  pe13_xme,  pe14_xme,  pe15_xme)
+peXmSlArr    = array.from(pe00_xmsl, pe01_xmsl, pe02_xmsl, pe03_xmsl, pe04_xmsl, pe05_xmsl, pe06_xmsl, pe07_xmsl, pe08_xmsl, pe09_xmsl, pe10_xmsl, pe11_xmsl, pe12_xmsl, pe13_xmsl, pe14_xmsl, pe15_xmsl)
+peXmTp1Arr   = array.from(pe00_xmt1, pe01_xmt1, pe02_xmt1, pe03_xmt1, pe04_xmt1, pe05_xmt1, pe06_xmt1, pe07_xmt1, pe08_xmt1, pe09_xmt1, pe10_xmt1, pe11_xmt1, pe12_xmt1, pe13_xmt1, pe14_xmt1, pe15_xmt1)
+peXmTp2Arr   = array.from(pe00_xmt2, pe01_xmt2, pe02_xmt2, pe03_xmt2, pe04_xmt2, pe05_xmt2, pe06_xmt2, pe07_xmt2, pe08_xmt2, pe09_xmt2, pe10_xmt2, pe11_xmt2, pe12_xmt2, pe13_xmt2, pe14_xmt2, pe15_xmt2)
+peXmTp3Arr   = array.from(pe00_xmt3, pe01_xmt3, pe02_xmt3, pe03_xmt3, pe04_xmt3, pe05_xmt3, pe06_xmt3, pe07_xmt3, pe08_xmt3, pe09_xmt3, pe10_xmt3, pe11_xmt3, pe12_xmt3, pe13_xmt3, pe14_xmt3, pe15_xmt3)
+peTagArr     = array.from(pe00_tag,  pe01_tag,  pe02_tag,  pe03_tag,  pe04_tag,  pe05_tag,  pe06_tag,  pe07_tag,  pe08_tag,  pe09_tag,  pe10_tag,  pe11_tag,  pe12_tag,  pe13_tag,  pe14_tag,  pe15_tag)
 
 // ─────────────────────────────────────────────────────────────
 // IST Session & Date Filter (09:00 to 15:45 IST)
@@ -463,28 +513,37 @@ bool   isWeekendAuto = not useCustomDate and (autoMarketYmd != rawNowYmd)
 // ─────────────────────────────────────────────────────────────
 // Stored Same-Time Supertrend Signals + XM-Edge Snapshot
 // ─────────────────────────────────────────────────────────────
-var int      curSessionYmd = na
-var int[]    sigBarTimes   = array.new_int()
-var string[] sigStrikeDisp = array.new_string()
-var string[] sigCalcStrike = array.new_string()
-var string[] sigCalcStInfo = array.new_string()
-var string[] sigPairs      = array.new_string()
-var bool[]   sigCrossStk   = array.new_bool()
-var string[] sigTimesIst   = array.new_string()
-var float[]  sigCeLtp      = array.new_float()
-var float[]  sigPeLtp      = array.new_float()
-var float[]  sigNiftyLtp   = array.new_float()
-var string[] sigXmLevels   = array.new_string()
-var string[] sigXmInfo     = array.new_string()
-var string[] sigXmType     = array.new_string()
-var string[] sigXmOpp      = array.new_string()
+var int      curSessionYmd  = na
+var string   curSessionIso  = ""
+var int[]    sigBarTimes    = array.new_int()
+var string[] sigStrikeDisp  = array.new_string()
+var string[] sigCalcStrike  = array.new_string()
+var float[]  sigCalcPrice   = array.new_float()
+var string[] sigCalcStInfo  = array.new_string()
+var string[] sigPairs       = array.new_string()
+var bool[]   sigCrossStk    = array.new_bool()
+var string[] sigTimesIst    = array.new_string()
+var float[]  sigCeLtp       = array.new_float()
+var float[]  sigPeLtp       = array.new_float()
+var float[]  sigNiftyLtp    = array.new_float()
+var string[] sigXmLevels    = array.new_string()
+var string[] sigXmInfo      = array.new_string()
+var string[] sigXmDisplay   = array.new_string()
+var string[] sigXmAction    = array.new_string()
+var string[] sigXmSigTime   = array.new_string()
+var string[] sigXmType      = array.new_string()
+var string[] sigXmOpp       = array.new_string()
+var bool[]   sigXmValid     = array.new_bool()
+var string[] sigXmReason    = array.new_string()
 
 if na(curSessionYmd) or activeYmd != curSessionYmd
     int prevYmd = curSessionYmd
     curSessionYmd := activeYmd
+    curSessionIso := useCustomDate ? f_ymdIsoFromTs(targetDateInp, IST_TZ) : f_ymdIsoFromTs(marketDayTs, IST_TZ)
     array.clear(sigBarTimes)
     array.clear(sigStrikeDisp)
     array.clear(sigCalcStrike)
+    array.clear(sigCalcPrice)
     array.clear(sigCalcStInfo)
     array.clear(sigPairs)
     array.clear(sigCrossStk)
@@ -494,8 +553,13 @@ if na(curSessionYmd) or activeYmd != curSessionYmd
     array.clear(sigNiftyLtp)
     array.clear(sigXmLevels)
     array.clear(sigXmInfo)
+    array.clear(sigXmDisplay)
+    array.clear(sigXmAction)
+    array.clear(sigXmSigTime)
     array.clear(sigXmType)
     array.clear(sigXmOpp)
+    array.clear(sigXmValid)
+    array.clear(sigXmReason)
     bool clearedOk = f_safeMapClear(rowAuditMap, "session_rollover_" + str.tostring(prevYmd) + "_to_" + str.tostring(activeYmd), activeYmd)
     if not clearedOk and enableLogs
         log.error("[SESSION_RESET_ERR] Failed to verify empty map on session rollover")
@@ -532,14 +596,14 @@ f_resolveCalcLeg(float spotVal, string pairCode, string stepStr) =>
     float calcStkF = f_calcStrikeVal(spotVal, stepStr)
     bool  isCe     = pairCode == "CE_BUY+PE_SELL"
     if na(calcStkF)
-        [-1, isCe, false, int(na), float(na)]
+        [-1, isCe, false, int(na), "— —/—/—/—"]
     else
-        int   calcStk    = int(calcStkF)
-        int   exactIdx   = f_strikeIdx(calcStk)
-        bool  isFallback = exactIdx < 0
-        int   sIdx       = exactIdx >= 0 ? exactIdx : f_nearestStrikeIdx(calcStk)
-        int   sigTs      = isCe ? ceTsArr.get(sIdx)     : peTsArr.get(sIdx)
-        float sigFlipCls = isCe ? ceSigClsArr.get(sIdx) : peSigClsArr.get(sIdx)
+        int    calcStk    = int(calcStkF)
+        int    exactIdx   = f_strikeIdx(calcStk, stepStr)
+        bool   isFallback = exactIdx < 0
+        int    sIdx       = exactIdx >= 0 ? exactIdx : f_nearestStrikeIdx(calcStk, stepStr)
+        int    sigTs      = isCe ? ceTsArr.get(sIdx)      : peTsArr.get(sIdx)
+        string sigOhlc    = isCe ? ceSigOhlcArr.get(sIdx) : peSigOhlcArr.get(sIdx)
 
         if na(sigTs)
             isFallback := true
@@ -549,10 +613,10 @@ f_resolveCalcLeg(float spotVal, string pairCode, string stepStr) =>
                 if not na(candTs) and (na(latestTs) or candTs > latestTs)
                     latestTs := candTs
                     sIdx     := i
-            sigTs      := latestTs
-            sigFlipCls := isCe ? ceSigClsArr.get(sIdx) : peSigClsArr.get(sIdx)
+            sigTs   := latestTs
+            sigOhlc := isCe ? ceSigOhlcArr.get(sIdx) : peSigOhlcArr.get(sIdx)
 
-        [sIdx, isCe, isFallback, sigTs, sigFlipCls]
+        [sIdx, isCe, isFallback, sigTs, sigOhlc]
 
 f_findOppositeLegSameDirXm(bool isCe, string baseType, int barTs) =>
     bool wantBuy  = (baseType == "BUY"  or baseType == "SB")
@@ -574,45 +638,80 @@ f_findOppositeLegSameDirXm(bool isCe, string baseType, int barTs) =>
 
     hitCount == 0 ? "" : (hitCount > 1 ? (firstHit + " (+" + str.tostring(hitCount - 1) + ")") : firstHit)
 
-f_rowJson(int idx) =>
-    '{"index":' + str.tostring(idx + 1) +
-     ',"bar_time":' + str.tostring(array.get(sigBarTimes, idx)) +
-     ',"time_ist":' + f_jsonEsc(array.get(sigTimesIst, idx)) +
-     ',"strike_disp":' + f_jsonEsc(array.get(sigStrikeDisp, idx)) +
-     ',"calc_strike":' + f_jsonEsc(array.get(sigCalcStrike, idx)) +
-     ',"calc_st_info":' + f_jsonEsc(array.get(sigCalcStInfo, idx)) +
-     ',"pair":' + f_jsonEsc(array.get(sigPairs, idx)) +
-     ',"cross_strike":' + (array.get(sigCrossStk, idx) ? "true" : "false") +
-     ',"ce_ltp":' + f_jsonNum(array.get(sigCeLtp, idx)) +
-     ',"pe_ltp":' + f_jsonNum(array.get(sigPeLtp, idx)) +
-     ',"spot_ltp":' + f_jsonNum(array.get(sigNiftyLtp, idx)) +
-     ',"xm_levels":' + f_jsonEsc(array.get(sigXmLevels, idx)) +
-     ',"xm_info":' + f_jsonEsc(array.get(sigXmInfo, idx)) +
-     ',"xm_type":' + f_jsonEsc(array.get(sigXmType, idx)) +
-     ',"xm_opp_leg":' + f_jsonEsc(array.get(sigXmOpp, idx)) + '}'
+f_hasOppositeLegExactType(bool isCe, string wantType, int barTs) =>
+    bool matched = false
+    for i = 0 to 15
+        int    candTs  = isCe ? peXmTsArr.get(i)   : ceXmTsArr.get(i)
+        string candTyp = isCe ? peXmTypeArr.get(i) : ceXmTypeArr.get(i)
+        if not na(candTs) and candTs == barTs and candTyp == wantType
+            matched := true
+            break
+    matched
 
-f_buildFullWebhookJson(int latestIdx) =>
-    string rowsJson = ""
-    int total = array.size(sigStrikeDisp)
-    if webhookAllRows and total > 0
-        for i = 0 to total - 1
-            string sep = i > 0 ? "," : ""
-            rowsJson := rowsJson + sep + f_rowJson(i)
-    else if total > 0 and latestIdx >= 0
-        rowsJson := f_rowJson(latestIdx)
+f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExactSell) =>
+    bool isBuyBase = switch ruleMode
+        "BUY Only"            => (xmType == "BUY")
+        "BUY / SB (No CARRY)" => (xmType == "BUY" or xmType == "SB") and (xmStatus != "CARRY")
+        => (xmType == "BUY" or xmType == "SB")
 
-    '{"source":' + f_jsonEsc(webhookSourceId) +
+    bool isSsWithOppSell = (xmType == "SS") and oppIsExactSell
+
+    if xmType == "—" or xmStatus == "NA"
+        [false, "XM_NA"]
+    else if isSsWithOppSell
+        [true, "VALID_SS_OPP_SELL"]
+    else if not isBuyBase
+        [false, "XM_" + xmType]
+    else if ruleMode == "BUY / SB (No CARRY)" and xmStatus == "CARRY"
+        [false, "XM_CARRY"]
+    else
+        [true, "VALID_" + xmType]
+
+f_singleRowWebhookJson(int idx) =>
+    string p1Key      = f_p1FieldName(curSessionYmd)
+    string stkDisp    = array.get(sigStrikeDisp, idx)
+    string calcStk    = array.get(sigCalcStrike, idx)
+    float  calcPrice  = array.get(sigCalcPrice, idx)
+    string pairCode   = array.get(sigPairs, idx)
+    bool   isCross    = array.get(sigCrossStk, idx)
+    string pairTagJson = isCross ? '"XSTK"' : "null"
+    float  spotVal    = array.get(sigNiftyLtp, idx)
+    string stTime     = array.get(sigTimesIst, idx)
+    string xmDisp     = array.get(sigXmDisplay, idx)
+    string xmAction   = array.get(sigXmAction, idx)
+    string xmSigTime  = array.get(sigXmSigTime, idx)
+    string xmOpp      = array.get(sigXmOpp, idx)
+    bool   isValid    = array.get(sigXmValid, idx)
+    string validTxt   = isValid ? "valid" : "not valid"
+    string dateStr    = str.length(curSessionIso) > 0 ? curSessionIso : str.tostring(curSessionYmd)
+
+    '{"metadata":{"date":' + f_jsonEsc(dateStr) +
+     ',"session_ymd":' + str.tostring(curSessionYmd) +
+     ',"indicator_title":' + f_jsonEsc(indicatorTitle) +
+     ',"source":' + f_jsonEsc(webhookSourceId) +
      ',"symbol":' + f_jsonEsc(syminfo.tickerid) +
      ',"timeframe":' + f_jsonEsc(timeframe.period) +
-     ',"session_ymd":' + str.tostring(curSessionYmd) +
-     ',"row_count":' + str.tostring(total) +
-     ',"footprint":' + f_footprintJson() +
-     ',"rows":[' + rowsJson + ']}'
+     ',"valid_rule":' + f_jsonEsc(validRuleOpt) +
+     '},"row":{"index":' + str.tostring(idx + 1) +
+     ',"' + p1Key + '":' + f_jsonStrOrNull(stkDisp) +
+     ',"calc_strike":' + f_jsonStrOrNull(calcStk) +
+     ',"calc_price_s1":' + f_jsonNum(calcPrice) +
+     ',"pair":' + f_jsonStrOrNull(pairCode) +
+     ',"pair_tag":' + pairTagJson +
+     ',"spot":' + f_jsonNum(spotVal) +
+     ',"st_time":' + f_jsonStrOrNull(stTime) +
+     ',"xm_signal":' + f_jsonStrOrNull(xmDisp) +
+     ',"xm_signal_action":' + f_jsonStrOrNull(xmAction) +
+     ',"xm_signal_time":' + f_jsonStrOrNull(xmSigTime) +
+     ',"xm_opp_leg":' + f_jsonStrOrNull(xmOpp) +
+     ',"valid":' + f_jsonEsc(validTxt) +
+     ',"is_valid":' + (isValid ? "true" : "false") + '}}'
 
 f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, float pLtp, float spotLtp) =>
     string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
-    [sIdx, isCe, isFallback, sigTs, sigFlipCls] = f_resolveCalcLeg(spotLtp, pairCode, calcStepOpt)
-    string calcInfo = sIdx >= 0 ? (isFallback ? "~" : "") + f_numText(sigFlipCls) : "—"
+    [sIdx, isCe, isFallback, sigTs, sigOhlc] = f_resolveCalcLeg(spotLtp, pairCode, calcStepOpt)
+    string calcInfo = sIdx >= 0 ? (isFallback ? "~" : "") + sigOhlc : "—"
+    float  calcPriceS1 = sIdx >= 0 ? f_calcClassicS1(sigOhlc) : float(na)
 
     string xmType  = "—"
     int    xmTs    = na
@@ -633,17 +732,21 @@ f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, floa
         xmTp3   := f_clampTick(isCe ? ceXmTp3Arr.get(sIdx) : peXmTp3Arr.get(sIdx))
         xmLeg   := isCe ? ceTagArr.get(sIdx)    : peTagArr.get(sIdx)
 
-    string xmStatus = na(xmTs) ? "NA" : (xmTs == time ? "MATCH" : "CARRY")
-    string xmLvlStr = na(xmEntry) ? "—" :
+    string xmStatus       = na(xmTs) ? "NA" : (xmTs == time ? "MATCH" : "CARRY")
+    string xmLvlStr       = na(xmEntry) ? "—" :
          "E:" + f_numText(xmEntry) + " SL:" + f_numText(xmSl) + " T:" + f_numText(xmTp1) + "/" + f_numText(xmTp2) + "/" + f_numText(xmTp3)
-    string xmTsStr  = na(xmTs) ? "—" : str.format_time(xmTs, fmtIst, IST_TZ)
-    string xmSigStr = xmType + " [" + xmLeg + "|" + xmStatus + "] @ " + xmTsStr
-    string xmOppStr = sIdx >= 0 ? f_findOppositeLegSameDirXm(isCe, xmType, time) : ""
+    string xmTsStr        = na(xmTs) ? "—" : str.format_time(xmTs, fmtIst, IST_TZ)
+    string xmSigStr       = xmType + " [" + xmLeg + "|" + xmStatus + "] @ " + xmTsStr
+    string xmDisplayStr   = xmType + " / " + xmTsStr
+    string xmOppStr       = sIdx >= 0 ? f_findOppositeLegSameDirXm(isCe, xmType, time) : ""
+    bool   oppIsExactSell = sIdx >= 0 ? f_hasOppositeLegExactType(isCe, "SELL", time) : false
+    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell)
 
     int newIdx = array.size(sigStrikeDisp)
     array.push(sigBarTimes,   time)
     array.push(sigStrikeDisp, strikeDisp)
     array.push(sigCalcStrike, f_calcStrikeLabel(spotLtp, pairCode, calcStepOpt))
+    array.push(sigCalcPrice,  calcPriceS1)
     array.push(sigCalcStInfo, calcInfo)
     array.push(sigPairs,      pairCode)
     array.push(sigCrossStk,   isCross)
@@ -653,20 +756,25 @@ f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, floa
     array.push(sigNiftyLtp,   spotLtp)
     array.push(sigXmLevels,   xmLvlStr)
     array.push(sigXmInfo,     xmSigStr)
+    array.push(sigXmDisplay,  xmDisplayStr)
+    array.push(sigXmAction,   xmType)
+    array.push(sigXmSigTime,  xmTsStr)
     array.push(sigXmType,     xmType)
     array.push(sigXmOpp,      xmOppStr)
+    array.push(sigXmValid,    isValidRow)
+    array.push(sigXmReason,   validReason)
 
     string rowKey = str.tostring(time) + "_" + strikeDisp + "_" + pairCode
-    map.put(rowAuditMap, rowKey, f_rowJson(newIdx))
+    map.put(rowAuditMap, rowKey, f_singleRowWebhookJson(newIdx))
 
     if enableLogs
-        log.info("[SIGNAL_STORED] " + f_rowJson(newIdx))
+        log.info("[SIGNAL_STORED] " + f_singleRowWebhookJson(newIdx))
 
     newIdx
 
-bool barAllowed = not requireConf or barstate.isconfirmed
-bool dateMatch  = (istYmd == activeYmd)
-int  lastStoredIdx = -1
+bool barAllowed     = not requireConf or barstate.isconfirmed
+bool dateMatch      = (istYmd == activeYmd)
+int  lastStoredIdx  = -1
 bool newSignalAdded = false
 
 if enableMatch and dateMatch and inSessionWin and barAllowed
@@ -681,7 +789,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
             float  bestPeLtp    = na
 
             for i = 0 to 15
-                int  strike          = 25000 + i * 100
+                int  strike          = 25000 + i * strikeStep
                 bool pairCeBuyPeSell = (ceFbArr.get(i) == 1) and (peFsArr.get(i) == 1)
                 bool pairPeBuyCeSell = (peFbArr.get(i) == 1) and (ceFsArr.get(i) == 1)
                 if pairCeBuyPeSell or pairPeBuyCeSell
@@ -706,7 +814,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                 float bestCeSellDist = 1e18
 
                 for i = 0 to 15
-                    int   strike = 25000 + i * 100
+                    int   strike = 25000 + i * strikeStep
                     float dist   = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
                     if ceFbArr.get(i) == 1 and dist < bestCeBuyDist
                         bestCeBuyDist := dist
@@ -727,8 +835,8 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                     float bullScore = canCrossBull ? (bestCeBuyDist + bestPeSellDist) : 1e18
                     float bearScore = canCrossBear ? (bestPeBuyDist + bestCeSellDist) : 1e18
                     if canCrossBull and (not canCrossBear or bullScore <= bearScore)
-                        int buyStrike  = 25000 + bestCeBuyIdx * 100
-                        int sellStrike = 25000 + bestPeSellIdx * 100
+                        int buyStrike  = 25000 + bestCeBuyIdx * strikeStep
+                        int sellStrike = 25000 + bestPeSellIdx * strikeStep
                         bestIdx      := bestCeBuyIdx
                         bestPair     := "CE_BUY+PE_SELL"
                         bestCrossStk := true
@@ -736,13 +844,13 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                         bestCeLtp    := ceLtpArr.get(bestCeBuyIdx)
                         bestPeLtp    := peLtpArr.get(bestPeSellIdx)
                     else
-                        int buyStrike  = 25000 + bestPeBuyIdx * 100
-                        int sellStrike = 25000 + bestCeSellIdx * 100
+                        int buyStrike  = 25000 + bestPeBuyIdx * strikeStep
+                        int sellStrike = 25000 + bestCeSellIdx * strikeStep
                         bestIdx      := bestPeBuyIdx
                         bestPair     := "PE_BUY+CE_SELL"
                         bestCrossStk := true
                         bestDisp     := f_formatStrikeDisp(buyStrike, sellStrike, bestPair, true)
-                        bestCeLtp    := ceLtpArr.get(bestPeSellIdx)
+                        bestCeLtp    := ceLtpArr.get(bestCeSellIdx)
                         bestPeLtp    := peLtpArr.get(bestPeBuyIdx)
 
             if bestIdx >= 0
@@ -751,7 +859,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
     else
         bool anySameStrikeMatched = false
         for i = 0 to 15
-            int  strike          = 25000 + i * 100
+            int  strike          = 25000 + i * strikeStep
             bool pairCeBuyPeSell = (ceFbArr.get(i) == 1) and (peFsArr.get(i) == 1)
             bool pairPeBuyCeSell = (peFbArr.get(i) == 1) and (ceFsArr.get(i) == 1)
             if pairCeBuyPeSell or pairPeBuyCeSell
@@ -773,7 +881,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
             float bestCeSellDist = 1e18
 
             for i = 0 to 15
-                int   strike = 25000 + i * 100
+                int   strike = 25000 + i * strikeStep
                 float dist   = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
                 if ceFbArr.get(i) == 1 and dist < bestCeBuyDist
                     bestCeBuyDist := dist
@@ -797,8 +905,8 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                 string pairCode   = isCeBuy ? "CE_BUY+PE_SELL" : "PE_BUY+CE_SELL"
                 int    buyIdx     = isCeBuy ? bestCeBuyIdx : bestPeBuyIdx
                 int    sellIdx    = isCeBuy ? bestPeSellIdx : bestCeSellIdx
-                int    buyStrike  = 25000 + buyIdx * 100
-                int    sellStrike = 25000 + sellIdx * 100
+                int    buyStrike  = 25000 + buyIdx * strikeStep
+                int    sellStrike = 25000 + sellIdx * strikeStep
                 string strikeDisp = f_formatStrikeDisp(buyStrike, sellStrike, pairCode, true)
                 if not f_hasSignalKey(time, strikeDisp, pairCode)
                     float cLtpVal = isCeBuy ? ceLtpArr.get(buyIdx)  : ceLtpArr.get(sellIdx)
@@ -806,80 +914,164 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                     lastStoredIdx  := f_storeSignal(strikeDisp, pairCode, true, cLtpVal, pLtpVal, niftyLtp)
                     newSignalAdded := true
 
-string webhookPayload = f_buildFullWebhookJson(lastStoredIdx)
+// Row-wise webhook dispatch: fires one JSON payload per row
+int totalStoredRows = array.size(sigStrikeDisp)
+if enableWebhook and newSignalAdded and barAllowed and totalStoredRows > 0
+    if webhookAllRows
+        for i = 0 to totalStoredRows - 1
+            alert(f_singleRowWebhookJson(i), alert.freq_once_per_bar_close)
+    else if lastStoredIdx >= 0
+        alert(f_singleRowWebhookJson(lastStoredIdx), alert.freq_once_per_bar_close)
 
-if enableWebhook and newSignalAdded and barAllowed
-    alert(webhookPayload, alert.freq_once_per_bar_close)
-
-alertcondition(newSignalAdded and barAllowed, title="New Same-Time Row Webhook", message="Check alert() JSON payload for all stored rows.")
+alertcondition(newSignalAdded and barAllowed, title="New Same-Time Row Webhook", message="Row-wise metadata+row JSON webhook fired via alert().")
 
 // ─────────────────────────────────────────────────────────────
-// 4 Tables (11 columns: original 8 + Levels + XM Signal + XM Opp Leg)
+// Reference Legend Table (Top Right) + 4 Signal Tables (12 cols)
 // ─────────────────────────────────────────────────────────────
-var table tbl1 = table.new(position.bottom_left,   11, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
-var table tbl2 = table.new(position.bottom_center, 11, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
-var table tbl3 = table.new(position.bottom_right,  11, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
-var table tbl4 = table.new(position.top_right,     11, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tblLegend = table.new(position.top_right,    3,  5,  bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl1      = table.new(position.bottom_left,  12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl2      = table.new(position.bottom_center,12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl3      = table.new(position.bottom_right, 12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tbl4      = table.new(position.middle_right, 12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+
+f_renderLegend(table tbl, string tSize, int validCnt, int invalidCnt, int totalCnt) =>
+    table.clear(tbl, 0, 0, 2, 4)
+    if showLegendTbl
+        table.cell(tbl, 0, 0, "Ref",       text_color=color.white,  bgcolor=color.black,    text_size=tSize)
+        table.cell(tbl, 1, 0, "Rule",      text_color=color.white,  bgcolor=color.black,    text_size=tSize)
+        table.cell(tbl, 2, 0, "Count",     text_color=color.white,  bgcolor=color.black,    text_size=tSize)
+
+        table.cell(tbl, 0, 1, "■",         text_color=color.lime,   bgcolor=validRowBg,     text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 1, "VALID (" + validRuleOpt + ")", text_color=color.lime, bgcolor=validRowBg, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 1, str.tostring(validCnt), text_color=color.white, bgcolor=validRowBg, text_size=tSize, text_halign=text.align_right)
+
+        table.cell(tbl, 0, 2, "■",         text_color=color.red,    bgcolor=invalidRowBg,   text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 2, "NOT VALID", text_color=color.red,  bgcolor=invalidRowBg,   text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 2, str.tostring(invalidCnt), text_color=color.white, bgcolor=invalidRowBg, text_size=tSize, text_halign=text.align_right)
+
+        table.cell(tbl, 0, 3, "Σ",         text_color=color.aqua,   bgcolor=color.black,    text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 3, "Total Stored", text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 3, str.tostring(totalCnt), text_color=color.aqua, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
+
+        string filtTxt = hideInvalid ? "FILTER: VALID ONLY" : "FILTER: ALL ROWS"
+        table.cell(tbl, 0, 4, "i",         text_color=color.yellow, bgcolor=color.black,    text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 4, filtTxt,     text_color=color.yellow, bgcolor=color.black,    text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 4, "Calc XM",   text_color=color.silver, bgcolor=color.black,    text_size=tSize, text_halign=text.align_right)
 
 f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, string tSize, string hdrMeta) =>
-    table.clear(tbl, 0, 0, 10, 25)
-    int totalStored  = math.min(array.size(sigStrikeDisp), maxSignals)
-    int countInChunk = startIdx < totalStored ? math.min(endIdx, totalStored) - startIdx : 0
+    table.clear(tbl, 0, 0, 11, 25)
+    int[] dispIndices = array.new_int()
+    int   totalStored = math.min(array.size(sigStrikeDisp), maxSignals)
+    if totalStored > 0
+        for i = 0 to totalStored - 1
+            bool ok = not hideInvalid or array.get(sigXmValid, i)
+            if ok
+                array.push(dispIndices, i)
+
+    int dispTotal    = array.size(dispIndices)
+    int countInChunk = startIdx < dispTotal ? math.min(endIdx, dispTotal) - startIdx : 0
 
     if countInChunk == 0 and not showEmptyT
         na
     else
         string title = "P" + str.tostring(chunkIdx) + " (" + str.tostring(startIdx + 1) + "-" + str.tostring(endIdx) + ")" + hdrMeta
-        table.cell(tbl, 0,  0, "#",               text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 1,  0, title,             text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 2,  0, "Calc Strike",     text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 3,  0, "Calc ST / Close", text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 4,  0, "Pair",            text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 5,  0, "CE / PE",         text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 6,  0, "Spot",            text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 7,  0, "ST Time",         text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 8,  0, "Levels",          text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 9,  0, "XM Signal",       text_color=color.white, bgcolor=color.black, text_size=tSize)
-        table.cell(tbl, 10, 0, "XM Opp Leg",      text_color=color.white, bgcolor=color.black, text_size=tSize)
+
+        int hCol = 0
+        table.cell(tbl, hCol, 0, "#", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        hCol += 1
+        table.cell(tbl, hCol, 0, title, text_color=color.white, bgcolor=color.black, text_size=tSize)
+        hCol += 1
+        table.cell(tbl, hCol, 0, "Calc Strike", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        hCol += 1
+        table.cell(tbl, hCol, 0, "Calc Price (S1)", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        hCol += 1
+        if showVerbose
+            table.cell(tbl, hCol, 0, "Calc ST / Ticker OHLC", text_color=color.white, bgcolor=color.black, text_size=tSize)
+            hCol += 1
+        table.cell(tbl, hCol, 0, "Pair", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        hCol += 1
+        if showVerbose
+            table.cell(tbl, hCol, 0, "CE / PE", text_color=color.white, bgcolor=color.black, text_size=tSize)
+            hCol += 1
+        table.cell(tbl, hCol, 0, "Spot", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        hCol += 1
+        table.cell(tbl, hCol, 0, "ST Time", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        hCol += 1
+        table.cell(tbl, hCol, 0, "XM Signal", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        hCol += 1
+        table.cell(tbl, hCol, 0, "XM Opp Leg", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        hCol += 1
+        table.cell(tbl, hCol, 0, "Valid", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        int visibleCols = hCol + 1
 
         if countInChunk == 0
-            for c = 0 to 10
+            for c = 0 to visibleCols - 1
                 table.cell(tbl, c, 1, c == 1 ? "No signals" : "—", text_color=color.gray, bgcolor=color.black, text_size=tSize)
         else
             for offset = 0 to countInChunk - 1
-                int    idx      = startIdx + offset
-                string stkDisp  = array.get(sigStrikeDisp, idx)
-                string calcStk  = array.get(sigCalcStrike, idx)
-                string calcInfo = array.get(sigCalcStInfo, idx)
-                string pr       = array.get(sigPairs, idx)
-                bool   isCross  = array.get(sigCrossStk, idx)
-                string label    = pr + (isCross ? " [XSTK]" : "")
-                color  prCol    = pr == "CE_BUY+PE_SELL" ? color.lime : color.red
-                color  calcCol  = str.startswith(calcInfo, "~") ? color.orange : color.yellow
-                string xmLvl    = array.get(sigXmLevels, idx)
-                string xmInfo   = array.get(sigXmInfo, idx)
-                string xmTyp    = array.get(sigXmType, idx)
-                string xmOpp    = array.get(sigXmOpp, idx)
-                bool   isCarry  = str.contains(xmInfo, "CARRY")
-                color  xmCol    = isCarry ? color.orange : ((xmTyp == "BUY" or xmTyp == "SB") ? color.lime : (xmTyp == "SELL" or xmTyp == "SS") ? color.red : color.silver)
-                color  oppCol   = str.contains(xmOpp, "BUY") or str.contains(xmOpp, "SB") ? color.lime : str.contains(xmOpp, "SELL") or str.contains(xmOpp, "SS") ? color.red : color.silver
+                int    idx       = array.get(dispIndices, startIdx + offset)
+                string stkDisp   = array.get(sigStrikeDisp, idx)
+                string calcStk   = array.get(sigCalcStrike, idx)
+                float  calcPrice = array.get(sigCalcPrice, idx)
+                string calcInfo  = array.get(sigCalcStInfo, idx)
+                string pr        = array.get(sigPairs, idx)
+                bool   isCross   = array.get(sigCrossStk, idx)
+                string label     = pr + (isCross ? " [XSTK]" : "")
+                color  prCol     = pr == "CE_BUY+PE_SELL" ? color.lime : color.red
+                color  calcCol   = str.startswith(calcInfo, "~") ? color.orange : color.yellow
+                string xmInfo    = array.get(sigXmInfo, idx)
+                string xmDisplay = array.get(sigXmDisplay, idx)
+                string xmTyp     = array.get(sigXmType, idx)
+                string xmOpp     = array.get(sigXmOpp, idx)
+                bool   isValid   = array.get(sigXmValid, idx)
+                color  rowBg     = isValid ? validRowBg : invalidRowBg
+                bool   isCarry   = str.contains(xmInfo, "CARRY")
+                color  xmCol     = isCarry ? color.orange : ((xmTyp == "BUY" or xmTyp == "SB") ? color.lime : (xmTyp == "SELL" or xmTyp == "SS") ? color.red : color.silver)
+                color  oppCol    = str.contains(xmOpp, "BUY") or str.contains(xmOpp, "SB") ? color.lime : str.contains(xmOpp, "SELL") or str.contains(xmOpp, "SS") ? color.red : color.silver
+                color  valCol    = isValid ? color.lime : color.red
+                string valTxt    = isValid ? "valid" : "not valid"
 
-                table.cell(tbl, 0,  offset + 1, str.tostring(idx + 1), text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
-                table.cell(tbl, 1,  offset + 1, stkDisp,               text_color=color.white,  bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 2,  offset + 1, calcStk,               text_color=color.aqua,   bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
-                table.cell(tbl, 3,  offset + 1, calcInfo,              text_color=calcCol,      bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 4,  offset + 1, label,                 text_color=prCol,        bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
-                table.cell(tbl, 5,  offset + 1, f_numText(array.get(sigCeLtp, idx)) + " / " + f_numText(array.get(sigPeLtp, idx)), text_color=color.yellow, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 6,  offset + 1, f_numText(array.get(sigNiftyLtp, idx)), text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 7,  offset + 1, array.get(sigTimesIst, idx), text_color=isCross ? color.orange : color.aqua, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
-                table.cell(tbl, 8,  offset + 1, xmLvl,                 text_color=color.white,  bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
-                table.cell(tbl, 9,  offset + 1, xmInfo,                text_color=xmCol,        bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
-                table.cell(tbl, 10, offset + 1, xmOpp,                 text_color=oppCol,       bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
+                int dCol = 0
+                table.cell(tbl, dCol, offset + 1, str.tostring(idx + 1), text_color=color.silver, bgcolor=rowBg, text_size=tSize, text_halign=text.align_center)
+                dCol += 1
+                table.cell(tbl, dCol, offset + 1, stkDisp, text_color=color.white, bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                dCol += 1
+                table.cell(tbl, dCol, offset + 1, calcStk, text_color=color.aqua, bgcolor=rowBg, text_size=tSize, text_halign=text.align_center)
+                dCol += 1
+                table.cell(tbl, dCol, offset + 1, f_numText(calcPrice), text_color=color.yellow, bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                dCol += 1
+                if showVerbose
+                    table.cell(tbl, dCol, offset + 1, calcInfo, text_color=calcCol, bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                    dCol += 1
+                table.cell(tbl, dCol, offset + 1, label, text_color=prCol, bgcolor=rowBg, text_size=tSize, text_halign=text.align_center)
+                dCol += 1
+                if showVerbose
+                    table.cell(tbl, dCol, offset + 1, f_numText(array.get(sigCeLtp, idx)) + " / " + f_numText(array.get(sigPeLtp, idx)), text_color=color.yellow, bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                    dCol += 1
+                table.cell(tbl, dCol, offset + 1, f_numText(array.get(sigNiftyLtp, idx)), text_color=color.silver, bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                dCol += 1
+                table.cell(tbl, dCol, offset + 1, array.get(sigTimesIst, idx), text_color=isCross ? color.orange : color.aqua, bgcolor=rowBg, text_size=tSize, text_halign=text.align_right)
+                dCol += 1
+                table.cell(tbl, dCol, offset + 1, xmDisplay, text_color=xmCol, bgcolor=rowBg, text_size=tSize, text_halign=text.align_left)
+                dCol += 1
+                table.cell(tbl, dCol, offset + 1, xmOpp, text_color=oppCol, bgcolor=rowBg, text_size=tSize, text_halign=text.align_left)
+                dCol += 1
+                table.cell(tbl, dCol, offset + 1, valTxt, text_color=valCol, bgcolor=rowBg, text_size=tSize, text_halign=text.align_center)
 
 if barstate.islast
     string tSize   = f_txtSize(tblSizeOpt)
     string modeTag = useCustomDate ? " [ADV]" : (isWeekendAuto ? " [LAST MKT]" : " [TODAY]")
     string hdrMeta = na(curSessionYmd) ? "" : " " + str.tostring(curSessionYmd) + modeTag
+
+    int totalStored = math.min(array.size(sigStrikeDisp), maxSignals)
+    int validCnt    = 0
+    if totalStored > 0
+        for i = 0 to totalStored - 1
+            if array.get(sigXmValid, i)
+                validCnt += 1
+    int invalidCnt = totalStored - validCnt
+
+    f_renderLegend(tblLegend, tSize, validCnt, invalidCnt, totalStored)
 
     f_renderChunk(tbl3, 1, 0,  25, tSize, hdrMeta)
     f_renderChunk(tbl1, 2, 25, 50, tSize, hdrMeta)
