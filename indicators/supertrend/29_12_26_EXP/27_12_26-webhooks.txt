@@ -42,7 +42,7 @@ xmTp3Mult  = input.float(3.0, "XM TP3 Mult", minval=0.1, step=0.1, group=grpXm)
 grpMatch      = "Same-Time Signal List (09:00-15:45 IST)"
 niftySym      = input.string("NSE:NIFTY", "NIFTY Index Symbol", group=grpMatch)
 calcStepOpt   = input.string("50", "Calc Strike Round-Up Step", options=["50", "100"], group=grpMatch)
-useCustomDate = input.bool(false, "Inspect Selected Date (OFF = Auto Market Day)", group=grpMatch)
+useCustomDate = input.bool(false, "Inspect Selected Date (OFF = Auto Market Day; live webhooks always active)", group=grpMatch)
 targetDateInp = input.time(timestamp("2026-12-18 00:00 +0530"), "Selected IST Date (when ON)", group=grpMatch)
 enableMatch   = input.bool(true, "Enable Same-Time CE/PE Check", group=grpMatch)
 uniqueTsOnly  = input.bool(true, "Unique Timestamps Only (Nearest Strike)", group=grpMatch)
@@ -564,6 +564,59 @@ if na(curSessionYmd) or activeYmd != curSessionYmd
     if not clearedOk and enableLogs
         log.error("[SESSION_RESET_ERR] Failed to verify empty map on session rollover")
 
+// Independent live-session storage: never affected by historical inspection mode.
+var map<string, string> rowAuditMapLive = map.new<string, string>()
+var int      curLiveSessionYmd  = na
+var string   curLiveSessionIso  = ""
+var int[]    liveSigBarTimes    = array.new_int()
+var string[] liveSigStrikeDisp  = array.new_string()
+var string[] liveSigCalcStrike  = array.new_string()
+var float[]  liveSigCalcPrice   = array.new_float()
+var string[] liveSigCalcStInfo  = array.new_string()
+var string[] liveSigPairs       = array.new_string()
+var bool[]   liveSigCrossStk    = array.new_bool()
+var string[] liveSigTimesIst    = array.new_string()
+var float[]  liveSigCeLtp       = array.new_float()
+var float[]  liveSigPeLtp       = array.new_float()
+var float[]  liveSigNiftyLtp    = array.new_float()
+var string[] liveSigXmLevels    = array.new_string()
+var string[] liveSigXmInfo      = array.new_string()
+var string[] liveSigXmDisplay   = array.new_string()
+var string[] liveSigXmAction    = array.new_string()
+var string[] liveSigXmSigTime   = array.new_string()
+var string[] liveSigXmType      = array.new_string()
+var string[] liveSigXmOpp       = array.new_string()
+var bool[]   liveSigXmValid     = array.new_bool()
+var string[] liveSigXmReason    = array.new_string()
+
+if na(curLiveSessionYmd) or autoMarketYmd != curLiveSessionYmd
+    int prevLiveYmd = curLiveSessionYmd
+    curLiveSessionYmd := autoMarketYmd
+    curLiveSessionIso := f_ymdIsoFromTs(marketDayTs, IST_TZ)
+    array.clear(liveSigBarTimes)
+    array.clear(liveSigStrikeDisp)
+    array.clear(liveSigCalcStrike)
+    array.clear(liveSigCalcPrice)
+    array.clear(liveSigCalcStInfo)
+    array.clear(liveSigPairs)
+    array.clear(liveSigCrossStk)
+    array.clear(liveSigTimesIst)
+    array.clear(liveSigCeLtp)
+    array.clear(liveSigPeLtp)
+    array.clear(liveSigNiftyLtp)
+    array.clear(liveSigXmLevels)
+    array.clear(liveSigXmInfo)
+    array.clear(liveSigXmDisplay)
+    array.clear(liveSigXmAction)
+    array.clear(liveSigXmSigTime)
+    array.clear(liveSigXmType)
+    array.clear(liveSigXmOpp)
+    array.clear(liveSigXmValid)
+    array.clear(liveSigXmReason)
+    map.clear(rowAuditMapLive)
+    if enableLogs
+        log.info("[LIVE_SESSION_RESET] previous=" + str.tostring(prevLiveYmd) + " current=" + str.tostring(autoMarketYmd))
+
 f_hasTimestamp(int barTs) =>
     bool exists = false
     int sz = array.size(sigBarTimes)
@@ -583,6 +636,27 @@ f_hasSignalKey(int barTs, string strikeDisp, string pairCode) =>
                 exists := true
                 break
     exists
+
+f_liveHasTimestamp(int barTs) =>
+    bool exists = false
+    int sz = array.size(liveSigBarTimes)
+    if sz > 0
+        for idx = 0 to sz - 1
+            if array.get(liveSigBarTimes, idx) == barTs
+                exists := true
+                break
+    exists
+
+f_liveHasSignalKey(int barTs, string strikeDisp, string pairCode) =>
+    bool exists = false
+    int sz = array.size(liveSigBarTimes)
+    if sz > 0
+        for idx = 0 to sz - 1
+            if array.get(liveSigBarTimes, idx) == barTs and array.get(liveSigStrikeDisp, idx) == strikeDisp and array.get(liveSigPairs, idx) == pairCode
+                exists := true
+                break
+    exists
+
 
 f_formatStrikeDisp(int buyStrike, int sellStrike, string pairCode, bool isCross) =>
     if not isCross
@@ -648,7 +722,17 @@ f_hasOppositeLegExactType(bool isCe, string wantType, int barTs) =>
             break
     matched
 
-f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExactSell) =>
+// Opening-candle validity rule:
+// At 09:15, 09:16 and 09:17 IST, validity depends only on the ST candle time
+// and XM signal type. XM timestamp/status (MATCH or CARRY) is deliberately ignored.
+f_isOpeningBuyWindow(int rowTs) =>
+    int rowHour = hour(rowTs, IST_TZ)
+    int rowMin  = minute(rowTs, IST_TZ)
+    rowHour == 9 and (rowMin == 15 or rowMin == 16 or rowMin == 17)
+
+f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExactSell, int rowTs) =>
+    bool isOpeningBuyWindow = f_isOpeningBuyWindow(rowTs)
+
     bool isBuyBase = switch ruleMode
         "BUY Only"            => (xmType == "BUY")
         "BUY / SB (No CARRY)" => (xmType == "BUY" or xmType == "SB") and (xmStatus != "CARRY")
@@ -656,7 +740,14 @@ f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExac
 
     bool isSsWithOppSell = (xmType == "SS") and oppIsExactSell
 
-    if xmType == "—" or xmStatus == "NA"
+    // Mandatory override for the first three market candles: XM type BUY only.
+    // XM timestamp and MATCH/CARRY status do not affect opening-window validity.
+    if isOpeningBuyWindow
+        if xmType == "BUY"
+            [true, "VALID_OPENING_BUY_0915_0917"]
+        else
+            [false, "OPENING_0915_0917_REQUIRES_BUY"]
+    else if xmType == "—" or xmStatus == "NA"
         [false, "XM_NA"]
     else if isSsWithOppSell
         [true, "VALID_SS_OPP_SELL"]
@@ -740,7 +831,7 @@ f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, floa
     string xmDisplayStr   = xmType + " / " + xmTsStr
     string xmOppStr       = sIdx >= 0 ? f_findOppositeLegSameDirXm(isCe, xmType, time) : ""
     bool   oppIsExactSell = sIdx >= 0 ? f_hasOppositeLegExactType(isCe, "SELL", time) : false
-    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell)
+    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell, time)
 
     int newIdx = array.size(sigStrikeDisp)
     array.push(sigBarTimes,   time)
@@ -771,6 +862,113 @@ f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, floa
         log.info("[SIGNAL_STORED] " + f_singleRowWebhookJson(newIdx))
 
     newIdx
+
+// Live webhook serialization and storage use their own session arrays.
+f_liveSingleRowWebhookJson(int idx) =>
+    string p1Key      = f_p1FieldName(curLiveSessionYmd)
+    string stkDisp    = array.get(liveSigStrikeDisp, idx)
+    string calcStk    = array.get(liveSigCalcStrike, idx)
+    float  calcPrice  = array.get(liveSigCalcPrice, idx)
+    string pairCode   = array.get(liveSigPairs, idx)
+    bool   isCross    = array.get(liveSigCrossStk, idx)
+    string pairTagJson = isCross ? '"XSTK"' : "null"
+    float  spotVal    = array.get(liveSigNiftyLtp, idx)
+    string stTime     = array.get(liveSigTimesIst, idx)
+    string xmDisp     = array.get(liveSigXmDisplay, idx)
+    string xmAction   = array.get(liveSigXmAction, idx)
+    string xmSigTime  = array.get(liveSigXmSigTime, idx)
+    string xmOpp      = array.get(liveSigXmOpp, idx)
+    bool   isValid    = array.get(liveSigXmValid, idx)
+    string validTxt   = isValid ? "valid" : "not valid"
+    string dateStr    = str.length(curLiveSessionIso) > 0 ? curLiveSessionIso : str.tostring(curLiveSessionYmd)
+
+    '{"metadata":{"date":' + f_jsonEsc(dateStr) +
+     ',"session_ymd":' + str.tostring(curLiveSessionYmd) +
+     ',"indicator_title":' + f_jsonEsc(indicatorTitle) +
+     ',"source":' + f_jsonEsc(webhookSourceId) +
+     ',"symbol":' + f_jsonEsc(syminfo.tickerid) +
+     ',"timeframe":' + f_jsonEsc(timeframe.period) +
+     ',"valid_rule":' + f_jsonEsc(validRuleOpt) +
+     '},"row":{"index":' + str.tostring(idx + 1) +
+     ',"' + p1Key + '":' + f_jsonStrOrNull(stkDisp) +
+     ',"calc_strike":' + f_jsonStrOrNull(calcStk) +
+     ',"calc_price_s1":' + f_jsonNum(calcPrice) +
+     ',"pair":' + f_jsonStrOrNull(pairCode) +
+     ',"pair_tag":' + pairTagJson +
+     ',"spot":' + f_jsonNum(spotVal) +
+     ',"st_time":' + f_jsonStrOrNull(stTime) +
+     ',"xm_signal":' + f_jsonStrOrNull(xmDisp) +
+     ',"xm_signal_action":' + f_jsonStrOrNull(xmAction) +
+     ',"xm_signal_time":' + f_jsonStrOrNull(xmSigTime) +
+     ',"xm_opp_leg":' + f_jsonStrOrNull(xmOpp) +
+     ',"valid":' + f_jsonEsc(validTxt) +
+     ',"is_valid":' + (isValid ? "true" : "false") + '}}'
+
+f_storeLiveSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, float pLtp, float spotLtp) =>
+    string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
+    [sIdx, isCe, isFallback, sigTs, sigOhlc] = f_resolveCalcLeg(spotLtp, pairCode, calcStepOpt)
+    string calcInfo = sIdx >= 0 ? (isFallback ? "~" : "") + sigOhlc : "—"
+    float  calcPriceS1 = sIdx >= 0 ? f_calcClassicS1(sigOhlc) : float(na)
+
+    string xmType  = "—"
+    int    xmTs    = na
+    float  xmEntry = na
+    float  xmSl    = na
+    float  xmTp1   = na
+    float  xmTp2   = na
+    float  xmTp3   = na
+    string xmLeg   = "—"
+
+    if sIdx >= 0
+        xmType  := isCe ? ceXmTypeArr.get(sIdx) : peXmTypeArr.get(sIdx)
+        xmTs    := isCe ? ceXmTsArr.get(sIdx)   : peXmTsArr.get(sIdx)
+        xmEntry := isCe ? ceXmEntArr.get(sIdx)  : peXmEntArr.get(sIdx)
+        xmSl    := isCe ? ceXmSlArr.get(sIdx)   : peXmSlArr.get(sIdx)
+        xmTp1   := f_clampTick(isCe ? ceXmTp1Arr.get(sIdx) : peXmTp1Arr.get(sIdx))
+        xmTp2   := f_clampTick(isCe ? ceXmTp2Arr.get(sIdx) : peXmTp2Arr.get(sIdx))
+        xmTp3   := f_clampTick(isCe ? ceXmTp3Arr.get(sIdx) : peXmTp3Arr.get(sIdx))
+        xmLeg   := isCe ? ceTagArr.get(sIdx)    : peTagArr.get(sIdx)
+
+    string xmStatus       = na(xmTs) ? "NA" : (xmTs == time ? "MATCH" : "CARRY")
+    string xmLvlStr       = na(xmEntry) ? "—" :
+         "E:" + f_numText(xmEntry) + " SL:" + f_numText(xmSl) + " T:" + f_numText(xmTp1) + "/" + f_numText(xmTp2) + "/" + f_numText(xmTp3)
+    string xmTsStr        = na(xmTs) ? "—" : str.format_time(xmTs, fmtIst, IST_TZ)
+    string xmSigStr       = xmType + " [" + xmLeg + "|" + xmStatus + "] @ " + xmTsStr
+    string xmDisplayStr   = xmType + " / " + xmTsStr
+    string xmOppStr       = sIdx >= 0 ? f_findOppositeLegSameDirXm(isCe, xmType, time) : ""
+    bool   oppIsExactSell = sIdx >= 0 ? f_hasOppositeLegExactType(isCe, "SELL", time) : false
+    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell, time)
+
+    int newIdx = array.size(liveSigStrikeDisp)
+    array.push(liveSigBarTimes,   time)
+    array.push(liveSigStrikeDisp, strikeDisp)
+    array.push(liveSigCalcStrike, f_calcStrikeLabel(spotLtp, pairCode, calcStepOpt))
+    array.push(liveSigCalcPrice,  calcPriceS1)
+    array.push(liveSigCalcStInfo, calcInfo)
+    array.push(liveSigPairs,      pairCode)
+    array.push(liveSigCrossStk,   isCross)
+    array.push(liveSigTimesIst,   str.format_time(time, fmtIst, IST_TZ))
+    array.push(liveSigCeLtp,      cLtp)
+    array.push(liveSigPeLtp,      pLtp)
+    array.push(liveSigNiftyLtp,   spotLtp)
+    array.push(liveSigXmLevels,   xmLvlStr)
+    array.push(liveSigXmInfo,     xmSigStr)
+    array.push(liveSigXmDisplay,  xmDisplayStr)
+    array.push(liveSigXmAction,   xmType)
+    array.push(liveSigXmSigTime,  xmTsStr)
+    array.push(liveSigXmType,     xmType)
+    array.push(liveSigXmOpp,      xmOppStr)
+    array.push(liveSigXmValid,    isValidRow)
+    array.push(liveSigXmReason,   validReason)
+
+    string rowKey = str.tostring(time) + "_" + strikeDisp + "_" + pairCode
+    map.put(rowAuditMapLive, rowKey, f_liveSingleRowWebhookJson(newIdx))
+
+    if enableLogs
+        log.info("[SIGNAL_STORED] " + f_liveSingleRowWebhookJson(newIdx))
+
+    newIdx
+
 
 bool barAllowed     = not requireConf or barstate.isconfirmed
 bool dateMatch      = (istYmd == activeYmd)
@@ -914,16 +1112,159 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                     lastStoredIdx  := f_storeSignal(strikeDisp, pairCode, true, cLtpVal, pLtpVal, niftyLtp)
                     newSignalAdded := true
 
-// Row-wise webhook dispatch: fires one JSON payload per row
-int totalStoredRows = array.size(sigStrikeDisp)
-if enableWebhook and newSignalAdded and barAllowed and totalStoredRows > 0
-    if webhookAllRows
-        for i = 0 to totalStoredRows - 1
-            alert(f_singleRowWebhookJson(i), alert.freq_once_per_bar_close)
-    else if lastStoredIdx >= 0
-        alert(f_singleRowWebhookJson(lastStoredIdx), alert.freq_once_per_bar_close)
+// Independent live pipeline: always processes autoMarketYmd, regardless of useCustomDate.
+bool liveDateMatch      = (istYmd == autoMarketYmd)
+int  liveLastStoredIdx  = -1
+bool liveNewSignalAdded = false
 
-alertcondition(newSignalAdded and barAllowed, title="New Same-Time Row Webhook", message="Row-wise metadata+row JSON webhook fired via alert().")
+if enableMatch and liveDateMatch and inSessionWin and barAllowed
+    if uniqueTsOnly
+        if not f_liveHasTimestamp(time) and array.size(liveSigStrikeDisp) < maxSignals
+            int    bestIdx      = -1
+            string bestDisp     = ""
+            string bestPair     = ""
+            bool   bestCrossStk = false
+            float  bestDist     = 1e18
+            float  bestCeLtp    = na
+            float  bestPeLtp    = na
+
+            for i = 0 to 15
+                int  strike          = 25000 + i * strikeStep
+                bool pairCeBuyPeSell = (ceFbArr.get(i) == 1) and (peFsArr.get(i) == 1)
+                bool pairPeBuyCeSell = (peFbArr.get(i) == 1) and (ceFsArr.get(i) == 1)
+                if pairCeBuyPeSell or pairPeBuyCeSell
+                    float dist = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
+                    if dist < bestDist
+                        bestDist     := dist
+                        bestIdx      := i
+                        bestDisp     := str.tostring(strike)
+                        bestPair     := pairCeBuyPeSell ? "CE_BUY+PE_SELL" : "PE_BUY+CE_SELL"
+                        bestCrossStk := false
+                        bestCeLtp    := ceLtpArr.get(i)
+                        bestPeLtp    := peLtpArr.get(i)
+
+            if bestIdx < 0
+                int   bestCeBuyIdx   = -1
+                float bestCeBuyDist  = 1e18
+                int   bestPeSellIdx  = -1
+                float bestPeSellDist = 1e18
+                int   bestPeBuyIdx   = -1
+                float bestPeBuyDist  = 1e18
+                int   bestCeSellIdx  = -1
+                float bestCeSellDist = 1e18
+
+                for i = 0 to 15
+                    int   strike = 25000 + i * strikeStep
+                    float dist   = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
+                    if ceFbArr.get(i) == 1 and dist < bestCeBuyDist
+                        bestCeBuyDist := dist
+                        bestCeBuyIdx  := i
+                    if peFsArr.get(i) == 1 and dist < bestPeSellDist
+                        bestPeSellDist := dist
+                        bestPeSellIdx  := i
+                    if peFbArr.get(i) == 1 and dist < bestPeBuyDist
+                        bestPeBuyDist := dist
+                        bestPeBuyIdx  := i
+                    if ceFsArr.get(i) == 1 and dist < bestCeSellDist
+                        bestCeSellDist := dist
+                        bestCeSellIdx  := i
+
+                bool canCrossBull = (bestCeBuyIdx >= 0) and (bestPeSellIdx >= 0)
+                bool canCrossBear = (bestPeBuyIdx >= 0) and (bestCeSellIdx >= 0)
+                if canCrossBull or canCrossBear
+                    float bullScore = canCrossBull ? (bestCeBuyDist + bestPeSellDist) : 1e18
+                    float bearScore = canCrossBear ? (bestPeBuyDist + bestCeSellDist) : 1e18
+                    if canCrossBull and (not canCrossBear or bullScore <= bearScore)
+                        int buyStrike  = 25000 + bestCeBuyIdx * strikeStep
+                        int sellStrike = 25000 + bestPeSellIdx * strikeStep
+                        bestIdx      := bestCeBuyIdx
+                        bestPair     := "CE_BUY+PE_SELL"
+                        bestCrossStk := true
+                        bestDisp     := f_formatStrikeDisp(buyStrike, sellStrike, bestPair, true)
+                        bestCeLtp    := ceLtpArr.get(bestCeBuyIdx)
+                        bestPeLtp    := peLtpArr.get(bestPeSellIdx)
+                    else
+                        int buyStrike  = 25000 + bestPeBuyIdx * strikeStep
+                        int sellStrike = 25000 + bestCeSellIdx * strikeStep
+                        bestIdx      := bestPeBuyIdx
+                        bestPair     := "PE_BUY+CE_SELL"
+                        bestCrossStk := true
+                        bestDisp     := f_formatStrikeDisp(buyStrike, sellStrike, bestPair, true)
+                        bestCeLtp    := ceLtpArr.get(bestCeSellIdx)
+                        bestPeLtp    := peLtpArr.get(bestPeBuyIdx)
+
+            if bestIdx >= 0
+                liveLastStoredIdx  := f_storeLiveSignal(bestDisp, bestPair, bestCrossStk, bestCeLtp, bestPeLtp, niftyLtp)
+                liveNewSignalAdded := true
+    else
+        bool anySameStrikeMatched = false
+        for i = 0 to 15
+            int  strike          = 25000 + i * strikeStep
+            bool pairCeBuyPeSell = (ceFbArr.get(i) == 1) and (peFsArr.get(i) == 1)
+            bool pairPeBuyCeSell = (peFbArr.get(i) == 1) and (ceFsArr.get(i) == 1)
+            if pairCeBuyPeSell or pairPeBuyCeSell
+                anySameStrikeMatched := true
+                string pairCode   = pairCeBuyPeSell ? "CE_BUY+PE_SELL" : "PE_BUY+CE_SELL"
+                string strikeDisp = str.tostring(strike)
+                if not f_liveHasSignalKey(time, strikeDisp, pairCode) and array.size(liveSigStrikeDisp) < maxSignals
+                    liveLastStoredIdx  := f_storeLiveSignal(strikeDisp, pairCode, false, ceLtpArr.get(i), peLtpArr.get(i), niftyLtp)
+                    liveNewSignalAdded := true
+
+        if not anySameStrikeMatched and array.size(liveSigStrikeDisp) < maxSignals
+            int   bestCeBuyIdx   = -1
+            float bestCeBuyDist  = 1e18
+            int   bestPeSellIdx  = -1
+            float bestPeSellDist = 1e18
+            int   bestPeBuyIdx   = -1
+            float bestPeBuyDist  = 1e18
+            int   bestCeSellIdx  = -1
+            float bestCeSellDist = 1e18
+
+            for i = 0 to 15
+                int   strike = 25000 + i * strikeStep
+                float dist   = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
+                if ceFbArr.get(i) == 1 and dist < bestCeBuyDist
+                    bestCeBuyDist := dist
+                    bestCeBuyIdx  := i
+                if peFsArr.get(i) == 1 and dist < bestPeSellDist
+                    bestPeSellDist := dist
+                    bestPeSellIdx  := i
+                if peFbArr.get(i) == 1 and dist < bestPeBuyDist
+                    bestPeBuyDist := dist
+                    bestPeBuyIdx  := i
+                if ceFsArr.get(i) == 1 and dist < bestCeSellDist
+                    bestCeSellDist := dist
+                    bestCeSellIdx  := i
+
+            bool canCrossBull = (bestCeBuyIdx >= 0) and (bestPeSellIdx >= 0)
+            bool canCrossBear = (bestPeBuyIdx >= 0) and (bestCeSellIdx >= 0)
+            if canCrossBull or canCrossBear
+                float  bullScore  = canCrossBull ? (bestCeBuyDist + bestPeSellDist) : 1e18
+                float  bearScore  = canCrossBear ? (bestPeBuyDist + bestCeSellDist) : 1e18
+                bool   isCeBuy    = canCrossBull and (not canCrossBear or bullScore <= bearScore)
+                string pairCode   = isCeBuy ? "CE_BUY+PE_SELL" : "PE_BUY+CE_SELL"
+                int    buyIdx     = isCeBuy ? bestCeBuyIdx : bestPeBuyIdx
+                int    sellIdx    = isCeBuy ? bestPeSellIdx : bestCeSellIdx
+                int    buyStrike  = 25000 + buyIdx * strikeStep
+                int    sellStrike = 25000 + sellIdx * strikeStep
+                string strikeDisp = f_formatStrikeDisp(buyStrike, sellStrike, pairCode, true)
+                if not f_liveHasSignalKey(time, strikeDisp, pairCode)
+                    float cLtpVal = isCeBuy ? ceLtpArr.get(buyIdx)  : ceLtpArr.get(sellIdx)
+                    float pLtpVal = isCeBuy ? peLtpArr.get(sellIdx) : peLtpArr.get(buyIdx)
+                    liveLastStoredIdx  := f_storeLiveSignal(strikeDisp, pairCode, true, cLtpVal, pLtpVal, niftyLtp)
+                    liveNewSignalAdded := true
+
+
+// Row-wise webhook dispatch: always uses the independent live-session pipeline.
+int totalLiveStoredRows = array.size(liveSigStrikeDisp)
+if enableWebhook and liveNewSignalAdded and barAllowed and totalLiveStoredRows > 0
+    if webhookAllRows
+        for i = 0 to totalLiveStoredRows - 1
+            alert(f_liveSingleRowWebhookJson(i), alert.freq_once_per_bar_close)
+    else if liveLastStoredIdx >= 0
+        alert(f_liveSingleRowWebhookJson(liveLastStoredIdx), alert.freq_once_per_bar_close)
+
+alertcondition(liveNewSignalAdded and barAllowed, title="New Live Same-Time Row Webhook", message="Live row-wise metadata+row JSON webhook fired via alert().")
 
 // ─────────────────────────────────────────────────────────────
 // Reference Legend Table (Top Right) + 4 Signal Tables (12 cols)

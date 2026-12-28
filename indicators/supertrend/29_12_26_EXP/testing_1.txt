@@ -722,7 +722,17 @@ f_hasOppositeLegExactType(bool isCe, string wantType, int barTs) =>
             break
     matched
 
-f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExactSell) =>
+// Opening-candle validity rule:
+// At 09:15, 09:16 and 09:17 IST, validity depends only on the ST candle time
+// and XM signal type. XM timestamp/status (MATCH or CARRY) is deliberately ignored.
+f_isOpeningBuyWindow(int rowTs) =>
+    int rowHour = hour(rowTs, IST_TZ)
+    int rowMin  = minute(rowTs, IST_TZ)
+    rowHour == 9 and (rowMin == 15 or rowMin == 16 or rowMin == 17)
+
+f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExactSell, int rowTs) =>
+    bool isOpeningBuyWindow = f_isOpeningBuyWindow(rowTs)
+
     bool isBuyBase = switch ruleMode
         "BUY Only"            => (xmType == "BUY")
         "BUY / SB (No CARRY)" => (xmType == "BUY" or xmType == "SB") and (xmStatus != "CARRY")
@@ -730,7 +740,14 @@ f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExac
 
     bool isSsWithOppSell = (xmType == "SS") and oppIsExactSell
 
-    if xmType == "—" or xmStatus == "NA"
+    // Mandatory override for the first three market candles: XM type BUY only.
+    // XM timestamp and MATCH/CARRY status do not affect opening-window validity.
+    if isOpeningBuyWindow
+        if xmType == "BUY"
+            [true, "VALID_OPENING_BUY_0915_0917"]
+        else
+            [false, "OPENING_0915_0917_REQUIRES_BUY"]
+    else if xmType == "—" or xmStatus == "NA"
         [false, "XM_NA"]
     else if isSsWithOppSell
         [true, "VALID_SS_OPP_SELL"]
@@ -814,7 +831,7 @@ f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, floa
     string xmDisplayStr   = xmType + " / " + xmTsStr
     string xmOppStr       = sIdx >= 0 ? f_findOppositeLegSameDirXm(isCe, xmType, time) : ""
     bool   oppIsExactSell = sIdx >= 0 ? f_hasOppositeLegExactType(isCe, "SELL", time) : false
-    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell)
+    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell, time)
 
     int newIdx = array.size(sigStrikeDisp)
     array.push(sigBarTimes,   time)
@@ -920,7 +937,7 @@ f_storeLiveSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, 
     string xmDisplayStr   = xmType + " / " + xmTsStr
     string xmOppStr       = sIdx >= 0 ? f_findOppositeLegSameDirXm(isCe, xmType, time) : ""
     bool   oppIsExactSell = sIdx >= 0 ? f_hasOppositeLegExactType(isCe, "SELL", time) : false
-    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell)
+    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell, time)
 
     int newIdx = array.size(liveSigStrikeDisp)
     array.push(liveSigBarTimes,   time)
