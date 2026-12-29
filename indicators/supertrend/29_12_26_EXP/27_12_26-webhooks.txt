@@ -1,5 +1,5 @@
 //@version=6
-indicator("Adv - Supertrend Pair Monitor + Webhook", overlay=true, max_bars_back=2000, max_lines_count=500)
+indicator("Adv - Supertrend Pair Monitor + Webhook", overlay=true, max_bars_back=2000, max_lines_count=500, dynamic_requests=true)
 
 // ─────────────────────────────────────────────────────────────
 // Display Configuration (kept at the top for quick access)
@@ -191,18 +191,18 @@ f_p1FieldName(int sessionYmd) =>
 f_txtSize(string s) =>
     s == "tiny" ? size.tiny : s == "normal" ? size.normal : size.small
 
-f_strikeIdx(int strike, string stepStr) =>
+f_strikeIdx(int strike, string stepStr, int baseStrike) =>
     int step = stepStr == "100" ? 100 : 50
-    int idx = int((strike - 25000) / step)
-    bool validStep = ((strike - 25000) % step) == 0
+    int idx = int((strike - baseStrike) / step)
+    bool validStep = ((strike - baseStrike) % step) == 0
     (validStep and idx >= 0 and idx <= 15) ? idx : -1
 
-f_nearestStrikeIdx(int targetStrike, string stepStr) =>
+f_nearestStrikeIdx(int targetStrike, string stepStr, int baseStrike) =>
     int step = stepStr == "100" ? 100 : 50
     int bestIdx  = 0
-    int bestDiff = math.abs(25000 - targetStrike)
+    int bestDiff = math.abs(baseStrike - targetStrike)
     for i = 1 to 15
-        int s    = 25000 + i * step
+        int s    = baseStrike + i * step
         int diff = math.abs(s - targetStrike)
         if diff < bestDiff
             bestDiff := diff
@@ -229,6 +229,16 @@ f_calcStrikeLabel(float spotVal, string pairCode, string stepStr) =>
     else
         string side = pairCode == "CE_BUY+PE_SELL" ? "CE" : "PE"
         str.tostring(int(calcStk)) + "_" + side
+
+// Build the exact TradingView option ticker for the calculated strike.
+// calcStk format: STRIKE_CE or STRIKE_PE.
+f_calcStrikeSymbol(string calcStk, string expiryCode) =>
+    string[] parts = str.split(calcStk, "_")
+    string strikeText = array.size(parts) > 0 ? str.trim(array.get(parts, 0)) : ""
+    string side       = array.size(parts) > 1 ? str.trim(array.get(parts, 1)) : ""
+    string optionType = side == "CE" ? "C" : side == "PE" ? "P" : ""
+    bool valid = str.length(strikeText) > 0 and str.length(expiryCode) == 6 and optionType != "" and not na(str.tonumber(strikeText))
+    valid ? "NSE:NIFTY" + expiryCode + optionType + strikeText : "—"
 
 // Classic Floor Pivot Support 1 (S1) from the calculated strike signal candle.
 // sigOhlc format: TICKER OPEN/HIGH/LOW/CLOSE
@@ -460,71 +470,74 @@ f_optionSymbol(int strike, string optionSide) =>
 float niftyLtp = request.security(niftySym, timeframe.period, close, gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
 
 int strikeStep = calcStepOpt == "100" ? 100 : 50
+int atmStrike  = na(niftyLtp) ? na : int(math.round(niftyLtp / strikeStep) * strikeStep)
+// 16 strikes: seven below ATM, ATM and eight strikes above the lower bound.
+int strikeBase = na(atmStrike) ? na : atmStrike - 7 * strikeStep
 
-int ce00_strike = 25000 + 0 * strikeStep
+int ce00_strike = nz(strikeBase, 0) + 0 * strikeStep
 string ce00_pack = getStrikeData(f_optionSymbol(ce00_strike, "C"), "C" + str.tostring(ce00_strike))
-int ce01_strike = 25000 + 1 * strikeStep
+int ce01_strike = nz(strikeBase, 0) + 1 * strikeStep
 string ce01_pack = getStrikeData(f_optionSymbol(ce01_strike, "C"), "C" + str.tostring(ce01_strike))
-int ce02_strike = 25000 + 2 * strikeStep
+int ce02_strike = nz(strikeBase, 0) + 2 * strikeStep
 string ce02_pack = getStrikeData(f_optionSymbol(ce02_strike, "C"), "C" + str.tostring(ce02_strike))
-int ce03_strike = 25000 + 3 * strikeStep
+int ce03_strike = nz(strikeBase, 0) + 3 * strikeStep
 string ce03_pack = getStrikeData(f_optionSymbol(ce03_strike, "C"), "C" + str.tostring(ce03_strike))
-int ce04_strike = 25000 + 4 * strikeStep
+int ce04_strike = nz(strikeBase, 0) + 4 * strikeStep
 string ce04_pack = getStrikeData(f_optionSymbol(ce04_strike, "C"), "C" + str.tostring(ce04_strike))
-int ce05_strike = 25000 + 5 * strikeStep
+int ce05_strike = nz(strikeBase, 0) + 5 * strikeStep
 string ce05_pack = getStrikeData(f_optionSymbol(ce05_strike, "C"), "C" + str.tostring(ce05_strike))
-int ce06_strike = 25000 + 6 * strikeStep
+int ce06_strike = nz(strikeBase, 0) + 6 * strikeStep
 string ce06_pack = getStrikeData(f_optionSymbol(ce06_strike, "C"), "C" + str.tostring(ce06_strike))
-int ce07_strike = 25000 + 7 * strikeStep
+int ce07_strike = nz(strikeBase, 0) + 7 * strikeStep
 string ce07_pack = getStrikeData(f_optionSymbol(ce07_strike, "C"), "C" + str.tostring(ce07_strike))
-int ce08_strike = 25000 + 8 * strikeStep
+int ce08_strike = nz(strikeBase, 0) + 8 * strikeStep
 string ce08_pack = getStrikeData(f_optionSymbol(ce08_strike, "C"), "C" + str.tostring(ce08_strike))
-int ce09_strike = 25000 + 9 * strikeStep
+int ce09_strike = nz(strikeBase, 0) + 9 * strikeStep
 string ce09_pack = getStrikeData(f_optionSymbol(ce09_strike, "C"), "C" + str.tostring(ce09_strike))
-int ce10_strike = 25000 + 10 * strikeStep
+int ce10_strike = nz(strikeBase, 0) + 10 * strikeStep
 string ce10_pack = getStrikeData(f_optionSymbol(ce10_strike, "C"), "C" + str.tostring(ce10_strike))
-int ce11_strike = 25000 + 11 * strikeStep
+int ce11_strike = nz(strikeBase, 0) + 11 * strikeStep
 string ce11_pack = getStrikeData(f_optionSymbol(ce11_strike, "C"), "C" + str.tostring(ce11_strike))
-int ce12_strike = 25000 + 12 * strikeStep
+int ce12_strike = nz(strikeBase, 0) + 12 * strikeStep
 string ce12_pack = getStrikeData(f_optionSymbol(ce12_strike, "C"), "C" + str.tostring(ce12_strike))
-int ce13_strike = 25000 + 13 * strikeStep
+int ce13_strike = nz(strikeBase, 0) + 13 * strikeStep
 string ce13_pack = getStrikeData(f_optionSymbol(ce13_strike, "C"), "C" + str.tostring(ce13_strike))
-int ce14_strike = 25000 + 14 * strikeStep
+int ce14_strike = nz(strikeBase, 0) + 14 * strikeStep
 string ce14_pack = getStrikeData(f_optionSymbol(ce14_strike, "C"), "C" + str.tostring(ce14_strike))
-int ce15_strike = 25000 + 15 * strikeStep
+int ce15_strike = nz(strikeBase, 0) + 15 * strikeStep
 string ce15_pack = getStrikeData(f_optionSymbol(ce15_strike, "C"), "C" + str.tostring(ce15_strike))
 
-int pe00_strike = 25000 + 0 * strikeStep
+int pe00_strike = nz(strikeBase, 0) + 0 * strikeStep
 string pe00_pack = getStrikeData(f_optionSymbol(pe00_strike, "P"), "P" + str.tostring(pe00_strike))
-int pe01_strike = 25000 + 1 * strikeStep
+int pe01_strike = nz(strikeBase, 0) + 1 * strikeStep
 string pe01_pack = getStrikeData(f_optionSymbol(pe01_strike, "P"), "P" + str.tostring(pe01_strike))
-int pe02_strike = 25000 + 2 * strikeStep
+int pe02_strike = nz(strikeBase, 0) + 2 * strikeStep
 string pe02_pack = getStrikeData(f_optionSymbol(pe02_strike, "P"), "P" + str.tostring(pe02_strike))
-int pe03_strike = 25000 + 3 * strikeStep
+int pe03_strike = nz(strikeBase, 0) + 3 * strikeStep
 string pe03_pack = getStrikeData(f_optionSymbol(pe03_strike, "P"), "P" + str.tostring(pe03_strike))
-int pe04_strike = 25000 + 4 * strikeStep
+int pe04_strike = nz(strikeBase, 0) + 4 * strikeStep
 string pe04_pack = getStrikeData(f_optionSymbol(pe04_strike, "P"), "P" + str.tostring(pe04_strike))
-int pe05_strike = 25000 + 5 * strikeStep
+int pe05_strike = nz(strikeBase, 0) + 5 * strikeStep
 string pe05_pack = getStrikeData(f_optionSymbol(pe05_strike, "P"), "P" + str.tostring(pe05_strike))
-int pe06_strike = 25000 + 6 * strikeStep
+int pe06_strike = nz(strikeBase, 0) + 6 * strikeStep
 string pe06_pack = getStrikeData(f_optionSymbol(pe06_strike, "P"), "P" + str.tostring(pe06_strike))
-int pe07_strike = 25000 + 7 * strikeStep
+int pe07_strike = nz(strikeBase, 0) + 7 * strikeStep
 string pe07_pack = getStrikeData(f_optionSymbol(pe07_strike, "P"), "P" + str.tostring(pe07_strike))
-int pe08_strike = 25000 + 8 * strikeStep
+int pe08_strike = nz(strikeBase, 0) + 8 * strikeStep
 string pe08_pack = getStrikeData(f_optionSymbol(pe08_strike, "P"), "P" + str.tostring(pe08_strike))
-int pe09_strike = 25000 + 9 * strikeStep
+int pe09_strike = nz(strikeBase, 0) + 9 * strikeStep
 string pe09_pack = getStrikeData(f_optionSymbol(pe09_strike, "P"), "P" + str.tostring(pe09_strike))
-int pe10_strike = 25000 + 10 * strikeStep
+int pe10_strike = nz(strikeBase, 0) + 10 * strikeStep
 string pe10_pack = getStrikeData(f_optionSymbol(pe10_strike, "P"), "P" + str.tostring(pe10_strike))
-int pe11_strike = 25000 + 11 * strikeStep
+int pe11_strike = nz(strikeBase, 0) + 11 * strikeStep
 string pe11_pack = getStrikeData(f_optionSymbol(pe11_strike, "P"), "P" + str.tostring(pe11_strike))
-int pe12_strike = 25000 + 12 * strikeStep
+int pe12_strike = nz(strikeBase, 0) + 12 * strikeStep
 string pe12_pack = getStrikeData(f_optionSymbol(pe12_strike, "P"), "P" + str.tostring(pe12_strike))
-int pe13_strike = 25000 + 13 * strikeStep
+int pe13_strike = nz(strikeBase, 0) + 13 * strikeStep
 string pe13_pack = getStrikeData(f_optionSymbol(pe13_strike, "P"), "P" + str.tostring(pe13_strike))
-int pe14_strike = 25000 + 14 * strikeStep
+int pe14_strike = nz(strikeBase, 0) + 14 * strikeStep
 string pe14_pack = getStrikeData(f_optionSymbol(pe14_strike, "P"), "P" + str.tostring(pe14_strike))
-int pe15_strike = 25000 + 15 * strikeStep
+int pe15_strike = nz(strikeBase, 0) + 15 * strikeStep
 string pe15_pack = getStrikeData(f_optionSymbol(pe15_strike, "P"), "P" + str.tostring(pe15_strike))
 
 f_parsePack(string pack) =>
@@ -761,16 +774,16 @@ f_formatStrikeDisp(int buyStrike, int sellStrike, string pairCode, bool isCross)
     else
         str.tostring(buyStrike) + "P / " + str.tostring(sellStrike) + "C"
 
-f_resolveCalcLeg(float spotVal, string pairCode, string stepStr) =>
+f_resolveCalcLeg(float spotVal, string pairCode, string stepStr, int baseStrike) =>
     float calcStkF = f_calcStrikeVal(spotVal, pairCode, stepStr)
     bool  isCe     = pairCode == "CE_BUY+PE_SELL"
     if na(calcStkF)
         [-1, isCe, false, int(na), "— —/—/—/—"]
     else
         int    calcStk    = int(calcStkF)
-        int    exactIdx   = f_strikeIdx(calcStk, stepStr)
+        int    exactIdx   = f_strikeIdx(calcStk, stepStr, baseStrike)
         bool   isFallback = exactIdx < 0
-        int    sIdx       = exactIdx >= 0 ? exactIdx : f_nearestStrikeIdx(calcStk, stepStr)
+        int    sIdx       = exactIdx >= 0 ? exactIdx : f_nearestStrikeIdx(calcStk, stepStr, baseStrike)
         int    sigTs      = isCe ? ceTsArr.get(sIdx)      : peTsArr.get(sIdx)
         string sigOhlc    = isCe ? ceSigOhlcArr.get(sIdx) : peSigOhlcArr.get(sIdx)
 
@@ -858,6 +871,7 @@ f_singleRowWebhookJson(int idx) =>
     string p1Key       = f_p1FieldName(curSessionYmd)
     string stkDisp     = array.get(sigStrikeDisp, idx)
     string calcStk     = array.get(sigCalcStrike, idx)
+    string calcSymbol  = f_calcStrikeSymbol(calcStk, activeExpiryCode)
     float  calcPrice   = array.get(sigCalcPrice, idx)
     string pairCode    = array.get(sigPairs, idx)
     bool   isCross     = array.get(sigCrossStk, idx)
@@ -885,6 +899,7 @@ f_singleRowWebhookJson(int idx) =>
      '},"row":{"index":' + str.tostring(idx + 1) +
      ',"' + p1Key + '":' + f_jsonStrOrNull(stkDisp) +
      ',"calc_strike":' + f_jsonStrOrNull(calcStk) +
+     ',"calc_strike_symbol":' + f_jsonStrOrNull(calcSymbol) +
      ',"calc_price_s1":' + f_jsonNum(calcPrice) +
      ',"pair":' + f_jsonStrOrNull(pairCode) +
      ',"pair_tag":' + pairTagJson +
@@ -899,7 +914,7 @@ f_singleRowWebhookJson(int idx) =>
 
 f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, float pLtp, float spotLtp) =>
     string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
-    [sIdx, isCe, isFallback, sigTs, sigOhlc] = f_resolveCalcLeg(spotLtp, pairCode, calcStepOpt)
+    [sIdx, isCe, isFallback, sigTs, sigOhlc] = f_resolveCalcLeg(spotLtp, pairCode, calcStepOpt, strikeBase)
     string calcInfo = sIdx >= 0 ? (isFallback ? "~" : "") + (not na(sigTs) ? str.format_time(sigTs, fmtIst, IST_TZ) + " | " : "— | ") + sigOhlc : "—"
     float  calcPriceS1 = sIdx >= 0 ? f_calcClassicS1(sigOhlc) : float(na)
 
@@ -969,6 +984,7 @@ f_liveSingleRowWebhookJson(int idx) =>
     string p1Key       = f_p1FieldName(curLiveSessionYmd)
     string stkDisp     = array.get(liveSigStrikeDisp, idx)
     string calcStk     = array.get(liveSigCalcStrike, idx)
+    string calcSymbol  = f_calcStrikeSymbol(calcStk, liveExpiryCode)
     float  calcPrice   = array.get(liveSigCalcPrice, idx)
     string pairCode    = array.get(liveSigPairs, idx)
     bool   isCross     = array.get(liveSigCrossStk, idx)
@@ -996,6 +1012,7 @@ f_liveSingleRowWebhookJson(int idx) =>
      '},"row":{"index":' + str.tostring(idx + 1) +
      ',"' + p1Key + '":' + f_jsonStrOrNull(stkDisp) +
      ',"calc_strike":' + f_jsonStrOrNull(calcStk) +
+     ',"calc_strike_symbol":' + f_jsonStrOrNull(calcSymbol) +
      ',"calc_price_s1":' + f_jsonNum(calcPrice) +
      ',"pair":' + f_jsonStrOrNull(pairCode) +
      ',"pair_tag":' + pairTagJson +
@@ -1010,7 +1027,7 @@ f_liveSingleRowWebhookJson(int idx) =>
 
 f_storeLiveSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, float pLtp, float spotLtp) =>
     string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
-    [sIdx, isCe, isFallback, sigTs, sigOhlc] = f_resolveCalcLeg(spotLtp, pairCode, calcStepOpt)
+    [sIdx, isCe, isFallback, sigTs, sigOhlc] = f_resolveCalcLeg(spotLtp, pairCode, calcStepOpt, strikeBase)
     string calcInfo = sIdx >= 0 ? (isFallback ? "~" : "") + (not na(sigTs) ? str.format_time(sigTs, fmtIst, IST_TZ) + " | " : "— | ") + sigOhlc : "—"
     float  calcPriceS1 = sIdx >= 0 ? f_calcClassicS1(sigOhlc) : float(na)
 
@@ -1080,7 +1097,7 @@ bool dateMatch      = (istYmd == activeYmd)
 int  lastStoredIdx  = -1
 bool newSignalAdded = false
 
-if enableMatch and dateMatch and inSessionWin and barAllowed
+if enableMatch and not na(strikeBase) and dateMatch and inSessionWin and barAllowed
     if uniqueTsOnly
         if not f_hasTimestamp(time) and array.size(sigStrikeDisp) < maxSignals
             int    bestIdx      = -1
@@ -1092,7 +1109,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
             float  bestPeLtp    = na
 
             for i = 0 to 15
-                int  strike          = 25000 + i * strikeStep
+                int  strike          = nz(strikeBase, 0) + i * strikeStep
                 bool pairCeBuyPeSell = (ceFbArr.get(i) == 1) and (peFsArr.get(i) == 1)
                 bool pairPeBuyCeSell = (peFbArr.get(i) == 1) and (ceFsArr.get(i) == 1)
                 if pairCeBuyPeSell or pairPeBuyCeSell
@@ -1117,7 +1134,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                 float bestCeSellDist = 1e18
 
                 for i = 0 to 15
-                    int   strike = 25000 + i * strikeStep
+                    int   strike = nz(strikeBase, 0) + i * strikeStep
                     float dist   = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
                     if ceFbArr.get(i) == 1 and dist < bestCeBuyDist
                         bestCeBuyDist := dist
@@ -1138,8 +1155,8 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                     float bullScore = canCrossBull ? (bestCeBuyDist + bestPeSellDist) : 1e18
                     float bearScore = canCrossBear ? (bestPeBuyDist + bestCeSellDist) : 1e18
                     if canCrossBull and (not canCrossBear or bullScore <= bearScore)
-                        int buyStrike  = 25000 + bestCeBuyIdx * strikeStep
-                        int sellStrike = 25000 + bestPeSellIdx * strikeStep
+                        int buyStrike  = nz(strikeBase, 0) + bestCeBuyIdx * strikeStep
+                        int sellStrike = nz(strikeBase, 0) + bestPeSellIdx * strikeStep
                         bestIdx      := bestCeBuyIdx
                         bestPair     := "CE_BUY+PE_SELL"
                         bestCrossStk := true
@@ -1147,8 +1164,8 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                         bestCeLtp    := ceLtpArr.get(bestCeBuyIdx)
                         bestPeLtp    := peLtpArr.get(bestPeSellIdx)
                     else
-                        int buyStrike  = 25000 + bestPeBuyIdx * strikeStep
-                        int sellStrike = 25000 + bestCeSellIdx * strikeStep
+                        int buyStrike  = nz(strikeBase, 0) + bestPeBuyIdx * strikeStep
+                        int sellStrike = nz(strikeBase, 0) + bestCeSellIdx * strikeStep
                         bestIdx      := bestPeBuyIdx
                         bestPair     := "PE_BUY+CE_SELL"
                         bestCrossStk := true
@@ -1162,7 +1179,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
     else
         bool anySameStrikeMatched = false
         for i = 0 to 15
-            int  strike          = 25000 + i * strikeStep
+            int  strike          = nz(strikeBase, 0) + i * strikeStep
             bool pairCeBuyPeSell = (ceFbArr.get(i) == 1) and (peFsArr.get(i) == 1)
             bool pairPeBuyCeSell = (peFbArr.get(i) == 1) and (ceFsArr.get(i) == 1)
             if pairCeBuyPeSell or pairPeBuyCeSell
@@ -1184,7 +1201,7 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
             float bestCeSellDist = 1e18
 
             for i = 0 to 15
-                int   strike = 25000 + i * strikeStep
+                int   strike = nz(strikeBase, 0) + i * strikeStep
                 float dist   = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
                 if ceFbArr.get(i) == 1 and dist < bestCeBuyDist
                     bestCeBuyDist := dist
@@ -1208,8 +1225,8 @@ if enableMatch and dateMatch and inSessionWin and barAllowed
                 string pairCode   = isCeBuy ? "CE_BUY+PE_SELL" : "PE_BUY+CE_SELL"
                 int    buyIdx     = isCeBuy ? bestCeBuyIdx : bestPeBuyIdx
                 int    sellIdx    = isCeBuy ? bestPeSellIdx : bestCeSellIdx
-                int    buyStrike  = 25000 + buyIdx * strikeStep
-                int    sellStrike = 25000 + sellIdx * strikeStep
+                int    buyStrike  = nz(strikeBase, 0) + buyIdx * strikeStep
+                int    sellStrike = nz(strikeBase, 0) + sellIdx * strikeStep
                 string strikeDisp = f_formatStrikeDisp(buyStrike, sellStrike, pairCode, true)
                 if not f_hasSignalKey(time, strikeDisp, pairCode)
                     float cLtpVal = isCeBuy ? ceLtpArr.get(buyIdx)  : ceLtpArr.get(sellIdx)
@@ -1222,7 +1239,7 @@ bool liveDateMatch      = (istYmd == autoMarketYmd)
 int  liveLastStoredIdx  = -1
 bool liveNewSignalAdded = false
 
-if enableMatch and liveDateMatch and inSessionWin and barAllowed
+if enableMatch and not na(strikeBase) and liveDateMatch and inSessionWin and barAllowed
     if uniqueTsOnly
         if not f_liveHasTimestamp(time) and array.size(liveSigStrikeDisp) < maxSignals
             int    bestIdx      = -1
@@ -1234,7 +1251,7 @@ if enableMatch and liveDateMatch and inSessionWin and barAllowed
             float  bestPeLtp    = na
 
             for i = 0 to 15
-                int  strike          = 25000 + i * strikeStep
+                int  strike          = nz(strikeBase, 0) + i * strikeStep
                 bool pairCeBuyPeSell = (ceFbArr.get(i) == 1) and (peFsArr.get(i) == 1)
                 bool pairPeBuyCeSell = (peFbArr.get(i) == 1) and (ceFsArr.get(i) == 1)
                 if pairCeBuyPeSell or pairPeBuyCeSell
@@ -1259,7 +1276,7 @@ if enableMatch and liveDateMatch and inSessionWin and barAllowed
                 float bestCeSellDist = 1e18
 
                 for i = 0 to 15
-                    int   strike = 25000 + i * strikeStep
+                    int   strike = nz(strikeBase, 0) + i * strikeStep
                     float dist   = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
                     if ceFbArr.get(i) == 1 and dist < bestCeBuyDist
                         bestCeBuyDist := dist
@@ -1280,8 +1297,8 @@ if enableMatch and liveDateMatch and inSessionWin and barAllowed
                     float bullScore = canCrossBull ? (bestCeBuyDist + bestPeSellDist) : 1e18
                     float bearScore = canCrossBear ? (bestPeBuyDist + bestCeSellDist) : 1e18
                     if canCrossBull and (not canCrossBear or bullScore <= bearScore)
-                        int buyStrike  = 25000 + bestCeBuyIdx * strikeStep
-                        int sellStrike = 25000 + bestPeSellIdx * strikeStep
+                        int buyStrike  = nz(strikeBase, 0) + bestCeBuyIdx * strikeStep
+                        int sellStrike = nz(strikeBase, 0) + bestPeSellIdx * strikeStep
                         bestIdx      := bestCeBuyIdx
                         bestPair     := "CE_BUY+PE_SELL"
                         bestCrossStk := true
@@ -1289,8 +1306,8 @@ if enableMatch and liveDateMatch and inSessionWin and barAllowed
                         bestCeLtp    := ceLtpArr.get(bestCeBuyIdx)
                         bestPeLtp    := peLtpArr.get(bestPeSellIdx)
                     else
-                        int buyStrike  = 25000 + bestPeBuyIdx * strikeStep
-                        int sellStrike = 25000 + bestCeSellIdx * strikeStep
+                        int buyStrike  = nz(strikeBase, 0) + bestPeBuyIdx * strikeStep
+                        int sellStrike = nz(strikeBase, 0) + bestCeSellIdx * strikeStep
                         bestIdx      := bestPeBuyIdx
                         bestPair     := "PE_BUY+CE_SELL"
                         bestCrossStk := true
@@ -1304,7 +1321,7 @@ if enableMatch and liveDateMatch and inSessionWin and barAllowed
     else
         bool anySameStrikeMatched = false
         for i = 0 to 15
-            int  strike          = 25000 + i * strikeStep
+            int  strike          = nz(strikeBase, 0) + i * strikeStep
             bool pairCeBuyPeSell = (ceFbArr.get(i) == 1) and (peFsArr.get(i) == 1)
             bool pairPeBuyCeSell = (peFbArr.get(i) == 1) and (ceFsArr.get(i) == 1)
             if pairCeBuyPeSell or pairPeBuyCeSell
@@ -1326,7 +1343,7 @@ if enableMatch and liveDateMatch and inSessionWin and barAllowed
             float bestCeSellDist = 1e18
 
             for i = 0 to 15
-                int   strike = 25000 + i * strikeStep
+                int   strike = nz(strikeBase, 0) + i * strikeStep
                 float dist   = na(niftyLtp) ? float(i) : math.abs(float(strike) - niftyLtp)
                 if ceFbArr.get(i) == 1 and dist < bestCeBuyDist
                     bestCeBuyDist := dist
@@ -1350,8 +1367,8 @@ if enableMatch and liveDateMatch and inSessionWin and barAllowed
                 string pairCode   = isCeBuy ? "CE_BUY+PE_SELL" : "PE_BUY+CE_SELL"
                 int    buyIdx     = isCeBuy ? bestCeBuyIdx : bestPeBuyIdx
                 int    sellIdx    = isCeBuy ? bestPeSellIdx : bestCeSellIdx
-                int    buyStrike  = 25000 + buyIdx * strikeStep
-                int    sellStrike = 25000 + sellIdx * strikeStep
+                int    buyStrike  = nz(strikeBase, 0) + buyIdx * strikeStep
+                int    sellStrike = nz(strikeBase, 0) + sellIdx * strikeStep
                 string strikeDisp = f_formatStrikeDisp(buyStrike, sellStrike, pairCode, true)
                 if not f_liveHasSignalKey(time, strikeDisp, pairCode)
                     float cLtpVal = isCeBuy ? ceLtpArr.get(buyIdx)  : ceLtpArr.get(sellIdx)
