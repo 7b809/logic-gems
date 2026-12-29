@@ -230,6 +230,16 @@ f_calcStrikeLabel(float spotVal, string pairCode, string stepStr) =>
         string side = pairCode == "CE_BUY+PE_SELL" ? "CE" : "PE"
         str.tostring(int(calcStk)) + "_" + side
 
+// Build the exact TradingView option ticker for the calculated strike.
+// calcStk format: STRIKE_CE or STRIKE_PE.
+f_calcStrikeSymbol(string calcStk, string expiryCode) =>
+    string[] parts = str.split(calcStk, "_")
+    string strikeText = array.size(parts) > 0 ? str.trim(array.get(parts, 0)) : ""
+    string side       = array.size(parts) > 1 ? str.trim(array.get(parts, 1)) : ""
+    string optionType = side == "CE" ? "C" : side == "PE" ? "P" : ""
+    bool valid = str.length(strikeText) > 0 and str.length(expiryCode) == 6 and optionType != "" and not na(str.tonumber(strikeText))
+    valid ? "NSE:NIFTY" + expiryCode + optionType + strikeText : "—"
+
 // Classic Floor Pivot Support 1 (S1) from the calculated strike signal candle.
 // sigOhlc format: TICKER OPEN/HIGH/LOW/CLOSE
 f_calcClassicS1(string sigOhlc) =>
@@ -858,6 +868,7 @@ f_singleRowWebhookJson(int idx) =>
     string p1Key       = f_p1FieldName(curSessionYmd)
     string stkDisp     = array.get(sigStrikeDisp, idx)
     string calcStk     = array.get(sigCalcStrike, idx)
+    string calcSymbol  = f_calcStrikeSymbol(calcStk, activeExpiryCode)
     float  calcPrice   = array.get(sigCalcPrice, idx)
     string pairCode    = array.get(sigPairs, idx)
     bool   isCross     = array.get(sigCrossStk, idx)
@@ -885,6 +896,7 @@ f_singleRowWebhookJson(int idx) =>
      '},"row":{"index":' + str.tostring(idx + 1) +
      ',"' + p1Key + '":' + f_jsonStrOrNull(stkDisp) +
      ',"calc_strike":' + f_jsonStrOrNull(calcStk) +
+     ',"calc_strike_symbol":' + f_jsonStrOrNull(calcSymbol) +
      ',"calc_price_s1":' + f_jsonNum(calcPrice) +
      ',"pair":' + f_jsonStrOrNull(pairCode) +
      ',"pair_tag":' + pairTagJson +
@@ -969,6 +981,7 @@ f_liveSingleRowWebhookJson(int idx) =>
     string p1Key       = f_p1FieldName(curLiveSessionYmd)
     string stkDisp     = array.get(liveSigStrikeDisp, idx)
     string calcStk     = array.get(liveSigCalcStrike, idx)
+    string calcSymbol  = f_calcStrikeSymbol(calcStk, activeExpiryCode)
     float  calcPrice   = array.get(liveSigCalcPrice, idx)
     string pairCode    = array.get(liveSigPairs, idx)
     bool   isCross     = array.get(liveSigCrossStk, idx)
@@ -996,6 +1009,7 @@ f_liveSingleRowWebhookJson(int idx) =>
      '},"row":{"index":' + str.tostring(idx + 1) +
      ',"' + p1Key + '":' + f_jsonStrOrNull(stkDisp) +
      ',"calc_strike":' + f_jsonStrOrNull(calcStk) +
+     ',"calc_strike_symbol":' + f_jsonStrOrNull(calcSymbol) +
      ',"calc_price_s1":' + f_jsonNum(calcPrice) +
      ',"pair":' + f_jsonStrOrNull(pairCode) +
      ',"pair_tag":' + pairTagJson +
