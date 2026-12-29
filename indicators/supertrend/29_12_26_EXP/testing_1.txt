@@ -1,14 +1,16 @@
 //@version=6
-indicator("Supertrend Pair Monitor + Webhook", overlay=true, max_bars_back=2000, max_lines_count=500)
-
-// ⚠️ WEEKLY EXPIRY UPDATE REMINDER:
-// Expiry hardcoded as 261229 across all 16 CE + 16 PE symbols. Update as needed.
+indicator("Adv - Supertrend Pair Monitor + Webhook", overlay=true, max_bars_back=2000, max_lines_count=500)
 
 // ─────────────────────────────────────────────────────────────
 // Display Configuration (kept at the top for quick access)
 // ─────────────────────────────────────────────────────────────
 grpDisplay = "Display Settings"
 showVerbose = input.bool(false, "Show Verbose Columns", tooltip="When enabled, also display Calc ST / Ticker OHLC and CE / PE columns.", group=grpDisplay)
+
+grpExpiry     = "Expiry Cutoff Map"
+autoExpiryMap = input.bool(true, "Use Cutoff Map (OFF = Manual)", group=grpExpiry)
+expiryMapCsv  = input.string("2026-12-29:261229,2027-01-05:270105,2027-01-12:270112,2027-01-19:270119,2027-01-25:270125", "Cutoff Map (YYYY-MM-DD:YYMMDD,...)", group=grpExpiry)
+manualExpiry  = input.string("261229", "Manual Expiry Override", group=grpExpiry)
 
 grpSt      = "Supertrend"
 Periods    = input.int(10, "ATR Period", minval=1, group=grpSt)
@@ -90,6 +92,83 @@ f_ymdFromTs(int ts, string tz) =>
 f_ymdIsoFromTs(int ts, string tz) =>
     str.format_time(ts, "yyyy-MM-dd", tz)
 
+f_daysInMonth(int y, int m) =>
+    bool isLeap = (y % 4 == 0 and y % 100 != 0) or (y % 400 == 0)
+    m == 2 ? (isLeap ? 29 : 28) : (m == 4 or m == 6 or m == 9 or m == 11 ? 30 : 31)
+
+f_parseIsoYmd(string iso) =>
+    string s = str.trim(iso)
+    string[] p = str.split(s, "-")
+    if array.size(p) != 3
+        [false, -1]
+    else
+        float yf = str.tonumber(str.trim(array.get(p, 0)))
+        float mf = str.tonumber(str.trim(array.get(p, 1)))
+        float df = str.tonumber(str.trim(array.get(p, 2)))
+        bool okNums = not na(yf) and not na(mf) and not na(df) and math.floor(yf) == yf and math.floor(mf) == mf and math.floor(df) == df
+        int y = okNums ? int(yf) : -1
+        int m = okNums ? int(mf) : -1
+        int d = okNums ? int(df) : -1
+        bool okCal = okNums and y >= 2000 and m >= 1 and m <= 12 and d >= 1 and d <= f_daysInMonth(y, m)
+        [okCal, okCal ? (y * 10000 + m * 100 + d) : -1]
+
+f_resolveExpiryByCutoff(int refYmd, string mapCsv, bool useMap, string overrideCode) =>
+    string[] pairs    = str.split(mapCsv, ",")
+    int[]    cutoffs  = array.new_int()
+    string[] codes    = array.new_string()
+    bool     hadBad   = false
+    bool     hadDupes = false
+
+    if array.size(pairs) > 0
+        for i = 0 to array.size(pairs) - 1
+            string[] kv = str.split(str.trim(array.get(pairs, i)), ":")
+            if array.size(kv) != 2
+                hadBad := true
+            else
+                [dOk, cYmd] = f_parseIsoYmd(array.get(kv, 0))
+                string code = str.trim(array.get(kv, 1))
+                float codeNum = str.tonumber(code)
+                bool cOk = str.length(code) == 6 and not na(codeNum) and codeNum >= 0 and math.floor(codeNum) == codeNum
+                if not dOk or not cOk
+                    hadBad := true
+                else if array.includes(cutoffs, cYmd)
+                    hadDupes := true
+                else
+                    array.push(cutoffs, cYmd)
+                    array.push(codes, code)
+
+    int n = array.size(cutoffs)
+    if n > 1
+        for i = 0 to n - 2
+            for j = 0 to n - 2 - i
+                if array.get(cutoffs, j) > array.get(cutoffs, j + 1)
+                    int    tmpD = array.get(cutoffs, j)
+                    string tmpC = array.get(codes, j)
+                    array.set(cutoffs, j, array.get(cutoffs, j + 1))
+                    array.set(codes, j, array.get(codes, j + 1))
+                    array.set(cutoffs, j + 1, tmpD)
+                    array.set(codes, j + 1, tmpC)
+
+    string cleanOverride = str.trim(overrideCode)
+    bool ovOk = str.length(cleanOverride) == 6 and not na(str.tonumber(cleanOverride))
+
+    if not useMap
+        [ovOk ? cleanOverride : (n > 0 ? array.get(codes, 0) : "261229"), ovOk ? "MANUAL_OVERRIDE" : "MANUAL_INVALID_FALLBACK", ovOk]
+    else if n == 0
+        [cleanOverride, "EMPTY_MAP_FALLBACK", false]
+    else
+        int chosenIdx = -1
+        for i = 0 to n - 1
+            if refYmd <= array.get(cutoffs, i)
+                chosenIdx := i
+                break
+        if chosenIdx >= 0
+            string st = "MAP_MATCH" + (hadBad ? "|BAD_FMT" : "") + (hadDupes ? "|DUPES" : "")
+            [array.get(codes, chosenIdx), st, true]
+        else
+            string st = "PAST_LAST_CUTOFF_FALLBACK" + (hadBad ? "|BAD_FMT" : "") + (hadDupes ? "|DUPES" : "")
+            [array.get(codes, n - 1), st, false]
+
 f_numText(float v) =>
     na(v) ? "—" : str.tostring(v, format.mintick)
 
@@ -130,15 +209,21 @@ f_nearestStrikeIdx(int targetStrike, string stepStr) =>
             bestIdx  := i
     bestIdx
 
-f_calcStrikeVal(float spotVal, string stepStr) =>
+// Directional calculated strike selection:
+// CE (CALL) -> lower/equal strike using floor.
+// PE (PUT)  -> upper/equal strike using ceil.
+// At an exact strike price, both sides resolve to that same strike.
+f_calcStrikeVal(float spotVal, string pairCode, string stepStr) =>
     if na(spotVal)
         float(na)
     else
         float step = stepStr == "100" ? 100.0 : 50.0
-        math.ceil(spotVal / step) * step
+        bool isCe = pairCode == "CE_BUY+PE_SELL"
+        float strikeUnits = spotVal / step
+        (isCe ? math.floor(strikeUnits) : math.ceil(strikeUnits)) * step
 
 f_calcStrikeLabel(float spotVal, string pairCode, string stepStr) =>
-    float calcStk = f_calcStrikeVal(spotVal, stepStr)
+    float calcStk = f_calcStrikeVal(spotVal, pairCode, stepStr)
     if na(calcStk)
         "—"
     else
@@ -339,11 +424,35 @@ f_calcSupertrend(string legTag) =>
      str.tostring(xmLastTp3, format.mintick) + "|" +
      legTag
 
-getStrikeData(simple string sym, simple string legTag) =>
+// ─────────────────────────────────────────────────────────────
+// IST Session & Date Filter (09:00 to 15:45 IST) + Cutoff Expiry Map
+// ─────────────────────────────────────────────────────────────
+int    istMinOfDay   = hour(time, IST_TZ) * 60 + minute(time, IST_TZ)
+bool   inSessionWin  = (istMinOfDay >= 540) and (istMinOfDay <= 945)
+int    istYmd        = f_ymdFromTs(time, IST_TZ)
+int    rawNowYmd     = f_ymdFromTs(timenow, IST_TZ)
+int    marketDayTs   = f_lastMarketDayTs(timenow, IST_TZ)
+int    autoMarketYmd = f_ymdFromTs(marketDayTs, IST_TZ)
+int    customYmd     = f_ymdFromTs(targetDateInp, IST_TZ)
+int    activeYmd     = useCustomDate ? customYmd : autoMarketYmd
+bool   isWeekendAuto = not useCustomDate and (autoMarketYmd != rawNowYmd)
+
+[activeExpiryCode, expiryDiag, expiryOk] = f_resolveExpiryByCutoff(activeYmd, expiryMapCsv, autoExpiryMap, manualExpiry)
+[liveExpiryCode, liveExpiryDiag, liveExpiryOk] = f_resolveExpiryByCutoff(autoMarketYmd, expiryMapCsv, autoExpiryMap, manualExpiry)
+
+var string prevLoggedExpiry = ""
+if enableLogs and barstate.islast and (activeExpiryCode != prevLoggedExpiry or liveExpiryCode != prevLoggedExpiry)
+    if not expiryOk or str.contains(expiryDiag, "BAD_FMT") or str.contains(expiryDiag, "DUPES") or str.contains(expiryDiag, "PAST_LAST")
+        log.warning("[EXPIRY_WARN] active=" + activeExpiryCode + " (" + expiryDiag + ") | live=" + liveExpiryCode + " (" + liveExpiryDiag + ")")
+    else
+        log.info("[EXPIRY_RESOLVED] active=" + activeExpiryCode + " (" + expiryDiag + ") | live=" + liveExpiryCode + " (" + liveExpiryDiag + ")")
+    prevLoggedExpiry := activeExpiryCode
+
+getStrikeData(string sym, string legTag) =>
     request.security(sym, timeframe.period, f_calcSupertrend(legTag), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
 
-f_optionSymbol(simple int strike, simple string optionSide) =>
-    "NSE:NIFTY261229" + optionSide + str.tostring(strike)
+f_optionSymbol(int strike, string optionSide) =>
+    "NSE:NIFTY" + activeExpiryCode + optionSide + str.tostring(strike)
 
 // ─────────────────────────────────────────────────────────────
 // Spot + 16 CE / 16 PE Strikes; spacing selected by calcStepOpt
@@ -498,19 +607,6 @@ peXmTp3Arr   = array.from(pe00_xmt3, pe01_xmt3, pe02_xmt3, pe03_xmt3, pe04_xmt3,
 peTagArr     = array.from(pe00_tag,  pe01_tag,  pe02_tag,  pe03_tag,  pe04_tag,  pe05_tag,  pe06_tag,  pe07_tag,  pe08_tag,  pe09_tag,  pe10_tag,  pe11_tag,  pe12_tag,  pe13_tag,  pe14_tag,  pe15_tag)
 
 // ─────────────────────────────────────────────────────────────
-// IST Session & Date Filter (09:00 to 15:45 IST)
-// ─────────────────────────────────────────────────────────────
-int    istMinOfDay   = hour(time, IST_TZ) * 60 + minute(time, IST_TZ)
-bool   inSessionWin  = (istMinOfDay >= 540) and (istMinOfDay <= 945)
-int    istYmd        = f_ymdFromTs(time, IST_TZ)
-int    rawNowYmd     = f_ymdFromTs(timenow, IST_TZ)
-int    marketDayTs   = f_lastMarketDayTs(timenow, IST_TZ)
-int    autoMarketYmd = f_ymdFromTs(marketDayTs, IST_TZ)
-int    customYmd     = f_ymdFromTs(targetDateInp, IST_TZ)
-int    activeYmd     = useCustomDate ? customYmd : autoMarketYmd
-bool   isWeekendAuto = not useCustomDate and (autoMarketYmd != rawNowYmd)
-
-// ─────────────────────────────────────────────────────────────
 // Stored Same-Time Supertrend Signals + XM-Edge Snapshot
 // ─────────────────────────────────────────────────────────────
 var int      curSessionYmd  = na
@@ -657,7 +753,6 @@ f_liveHasSignalKey(int barTs, string strikeDisp, string pairCode) =>
                 break
     exists
 
-
 f_formatStrikeDisp(int buyStrike, int sellStrike, string pairCode, bool isCross) =>
     if not isCross
         str.tostring(buyStrike)
@@ -667,7 +762,7 @@ f_formatStrikeDisp(int buyStrike, int sellStrike, string pairCode, bool isCross)
         str.tostring(buyStrike) + "P / " + str.tostring(sellStrike) + "C"
 
 f_resolveCalcLeg(float spotVal, string pairCode, string stepStr) =>
-    float calcStkF = f_calcStrikeVal(spotVal, stepStr)
+    float calcStkF = f_calcStrikeVal(spotVal, pairCode, stepStr)
     bool  isCe     = pairCode == "CE_BUY+PE_SELL"
     if na(calcStkF)
         [-1, isCe, false, int(na), "— —/—/—/—"]
@@ -722,15 +817,12 @@ f_hasOppositeLegExactType(bool isCe, string wantType, int barTs) =>
             break
     matched
 
-// Opening-candle validity rule:
-// At 09:15, 09:16 and 09:17 IST, validity depends only on the ST candle time
-// and XM signal type. XM timestamp/status (MATCH or CARRY) is deliberately ignored.
 f_isOpeningBuyWindow(int rowTs) =>
     int rowHour = hour(rowTs, IST_TZ)
     int rowMin  = minute(rowTs, IST_TZ)
     rowHour == 9 and (rowMin == 15 or rowMin == 16 or rowMin == 17)
 
-f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExactSell, int rowTs) =>
+f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExactSell, bool calcStrikeStBuySameCandle, int rowTs) =>
     bool isOpeningBuyWindow = f_isOpeningBuyWindow(rowTs)
 
     bool isBuyBase = switch ruleMode
@@ -740,15 +832,19 @@ f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExac
 
     bool isSsWithOppSell = (xmType == "SS") and oppIsExactSell
 
-    // Mandatory override for the first three market candles: XM type BUY only.
-    // XM timestamp and MATCH/CARRY status do not affect opening-window validity.
     if isOpeningBuyWindow
-        if xmType == "BUY"
-            [true, "VALID_OPENING_BUY_0915_0917"]
+        if xmType != "BUY"
+            [false, "OPENING_0915_0917_REQUIRES_XM_BUY"]
+        else if not calcStrikeStBuySameCandle
+            [false, "OPENING_0915_0917_REQUIRES_CALC_ST_BUY"]
         else
-            [false, "OPENING_0915_0917_REQUIRES_BUY"]
+            [true, "VALID_OPENING_XM_BUY_AND_CALC_ST_BUY"]
     else if xmType == "—" or xmStatus == "NA"
         [false, "XM_NA"]
+    else if xmType == "SB" and xmStatus == "MATCH"
+        [true, "VALID_SAME_CANDLE_SB"]
+    else if xmType == "SB" and xmStatus == "CARRY"
+        [false, "XM_SB_CARRY"]
     else if isSsWithOppSell
         [true, "VALID_SS_OPP_SELL"]
     else if not isBuyBase
@@ -759,25 +855,28 @@ f_evalXmValidity(string xmType, string xmStatus, string ruleMode, bool oppIsExac
         [true, "VALID_" + xmType]
 
 f_singleRowWebhookJson(int idx) =>
-    string p1Key      = f_p1FieldName(curSessionYmd)
-    string stkDisp    = array.get(sigStrikeDisp, idx)
-    string calcStk    = array.get(sigCalcStrike, idx)
-    float  calcPrice  = array.get(sigCalcPrice, idx)
-    string pairCode   = array.get(sigPairs, idx)
-    bool   isCross    = array.get(sigCrossStk, idx)
+    string p1Key       = f_p1FieldName(curSessionYmd)
+    string stkDisp     = array.get(sigStrikeDisp, idx)
+    string calcStk     = array.get(sigCalcStrike, idx)
+    float  calcPrice   = array.get(sigCalcPrice, idx)
+    string pairCode    = array.get(sigPairs, idx)
+    bool   isCross     = array.get(sigCrossStk, idx)
     string pairTagJson = isCross ? '"XSTK"' : "null"
-    float  spotVal    = array.get(sigNiftyLtp, idx)
-    string stTime     = array.get(sigTimesIst, idx)
-    string xmDisp     = array.get(sigXmDisplay, idx)
-    string xmAction   = array.get(sigXmAction, idx)
-    string xmSigTime  = array.get(sigXmSigTime, idx)
-    string xmOpp      = array.get(sigXmOpp, idx)
-    bool   isValid    = array.get(sigXmValid, idx)
-    string validTxt   = isValid ? "valid" : "not valid"
-    string dateStr    = str.length(curSessionIso) > 0 ? curSessionIso : str.tostring(curSessionYmd)
+    float  spotVal     = array.get(sigNiftyLtp, idx)
+    string stTime      = array.get(sigTimesIst, idx)
+    string xmDisp      = array.get(sigXmDisplay, idx)
+    string xmAction    = array.get(sigXmAction, idx)
+    string xmSigTime   = array.get(sigXmSigTime, idx)
+    string xmOpp       = array.get(sigXmOpp, idx)
+    bool   isValid     = array.get(sigXmValid, idx)
+    string validTxt    = isValid ? "valid" : "not valid"
+    string dateStr     = str.length(curSessionIso) > 0 ? curSessionIso : str.tostring(curSessionYmd)
 
     '{"metadata":{"date":' + f_jsonEsc(dateStr) +
      ',"session_ymd":' + str.tostring(curSessionYmd) +
+     ',"expiry_code":' + f_jsonEsc(activeExpiryCode) +
+     ',"expiry_status":' + f_jsonEsc(expiryDiag) +
+     ',"expiry_valid":' + (expiryOk ? "true" : "false") +
      ',"indicator_title":' + f_jsonEsc(indicatorTitle) +
      ',"source":' + f_jsonEsc(webhookSourceId) +
      ',"symbol":' + f_jsonEsc(syminfo.tickerid) +
@@ -801,7 +900,7 @@ f_singleRowWebhookJson(int idx) =>
 f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, float pLtp, float spotLtp) =>
     string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
     [sIdx, isCe, isFallback, sigTs, sigOhlc] = f_resolveCalcLeg(spotLtp, pairCode, calcStepOpt)
-    string calcInfo = sIdx >= 0 ? (isFallback ? "~" : "") + sigOhlc : "—"
+    string calcInfo = sIdx >= 0 ? (isFallback ? "~" : "") + (not na(sigTs) ? str.format_time(sigTs, fmtIst, IST_TZ) + " | " : "— | ") + sigOhlc : "—"
     float  calcPriceS1 = sIdx >= 0 ? f_calcClassicS1(sigOhlc) : float(na)
 
     string xmType  = "—"
@@ -831,7 +930,9 @@ f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, floa
     string xmDisplayStr   = xmType + " / " + xmTsStr
     string xmOppStr       = sIdx >= 0 ? f_findOppositeLegSameDirXm(isCe, xmType, time) : ""
     bool   oppIsExactSell = sIdx >= 0 ? f_hasOppositeLegExactType(isCe, "SELL", time) : false
-    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell, time)
+    int    calcStrikeStBuyFlag = sIdx >= 0 ? (isCe ? ceFbArr.get(sIdx) : peFbArr.get(sIdx)) : 0
+    bool   calcStrikeStBuySameCandle = sIdx >= 0 and not isFallback and calcStrikeStBuyFlag == 1 and not na(sigTs) and sigTs == time
+    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell, calcStrikeStBuySameCandle, time)
 
     int newIdx = array.size(sigStrikeDisp)
     array.push(sigBarTimes,   time)
@@ -863,27 +964,30 @@ f_storeSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, floa
 
     newIdx
 
-// Live webhook serialization and storage use their own session arrays.
+// Live webhook serialization and storage use their own session arrays and liveExpiryCode.
 f_liveSingleRowWebhookJson(int idx) =>
-    string p1Key      = f_p1FieldName(curLiveSessionYmd)
-    string stkDisp    = array.get(liveSigStrikeDisp, idx)
-    string calcStk    = array.get(liveSigCalcStrike, idx)
-    float  calcPrice  = array.get(liveSigCalcPrice, idx)
-    string pairCode   = array.get(liveSigPairs, idx)
-    bool   isCross    = array.get(liveSigCrossStk, idx)
+    string p1Key       = f_p1FieldName(curLiveSessionYmd)
+    string stkDisp     = array.get(liveSigStrikeDisp, idx)
+    string calcStk     = array.get(liveSigCalcStrike, idx)
+    float  calcPrice   = array.get(liveSigCalcPrice, idx)
+    string pairCode    = array.get(liveSigPairs, idx)
+    bool   isCross     = array.get(liveSigCrossStk, idx)
     string pairTagJson = isCross ? '"XSTK"' : "null"
-    float  spotVal    = array.get(liveSigNiftyLtp, idx)
-    string stTime     = array.get(liveSigTimesIst, idx)
-    string xmDisp     = array.get(liveSigXmDisplay, idx)
-    string xmAction   = array.get(liveSigXmAction, idx)
-    string xmSigTime  = array.get(liveSigXmSigTime, idx)
-    string xmOpp      = array.get(liveSigXmOpp, idx)
-    bool   isValid    = array.get(liveSigXmValid, idx)
-    string validTxt   = isValid ? "valid" : "not valid"
-    string dateStr    = str.length(curLiveSessionIso) > 0 ? curLiveSessionIso : str.tostring(curLiveSessionYmd)
+    float  spotVal     = array.get(liveSigNiftyLtp, idx)
+    string stTime      = array.get(liveSigTimesIst, idx)
+    string xmDisp      = array.get(liveSigXmDisplay, idx)
+    string xmAction    = array.get(liveSigXmAction, idx)
+    string xmSigTime   = array.get(liveSigXmSigTime, idx)
+    string xmOpp       = array.get(liveSigXmOpp, idx)
+    bool   isValid     = array.get(liveSigXmValid, idx)
+    string validTxt    = isValid ? "valid" : "not valid"
+    string dateStr     = str.length(curLiveSessionIso) > 0 ? curLiveSessionIso : str.tostring(curLiveSessionYmd)
 
     '{"metadata":{"date":' + f_jsonEsc(dateStr) +
      ',"session_ymd":' + str.tostring(curLiveSessionYmd) +
+     ',"expiry_code":' + f_jsonEsc(liveExpiryCode) +
+     ',"expiry_status":' + f_jsonEsc(liveExpiryDiag) +
+     ',"expiry_valid":' + (liveExpiryOk ? "true" : "false") +
      ',"indicator_title":' + f_jsonEsc(indicatorTitle) +
      ',"source":' + f_jsonEsc(webhookSourceId) +
      ',"symbol":' + f_jsonEsc(syminfo.tickerid) +
@@ -907,7 +1011,7 @@ f_liveSingleRowWebhookJson(int idx) =>
 f_storeLiveSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, float pLtp, float spotLtp) =>
     string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
     [sIdx, isCe, isFallback, sigTs, sigOhlc] = f_resolveCalcLeg(spotLtp, pairCode, calcStepOpt)
-    string calcInfo = sIdx >= 0 ? (isFallback ? "~" : "") + sigOhlc : "—"
+    string calcInfo = sIdx >= 0 ? (isFallback ? "~" : "") + (not na(sigTs) ? str.format_time(sigTs, fmtIst, IST_TZ) + " | " : "— | ") + sigOhlc : "—"
     float  calcPriceS1 = sIdx >= 0 ? f_calcClassicS1(sigOhlc) : float(na)
 
     string xmType  = "—"
@@ -937,7 +1041,9 @@ f_storeLiveSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, 
     string xmDisplayStr   = xmType + " / " + xmTsStr
     string xmOppStr       = sIdx >= 0 ? f_findOppositeLegSameDirXm(isCe, xmType, time) : ""
     bool   oppIsExactSell = sIdx >= 0 ? f_hasOppositeLegExactType(isCe, "SELL", time) : false
-    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell, time)
+    int    calcStrikeStBuyFlag = sIdx >= 0 ? (isCe ? ceFbArr.get(sIdx) : peFbArr.get(sIdx)) : 0
+    bool   calcStrikeStBuySameCandle = sIdx >= 0 and not isFallback and calcStrikeStBuyFlag == 1 and not na(sigTs) and sigTs == time
+    [isValidRow, validReason] = f_evalXmValidity(xmType, xmStatus, validRuleOpt, oppIsExactSell, calcStrikeStBuySameCandle, time)
 
     int newIdx = array.size(liveSigStrikeDisp)
     array.push(liveSigBarTimes,   time)
@@ -968,7 +1074,6 @@ f_storeLiveSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, 
         log.info("[SIGNAL_STORED] " + f_liveSingleRowWebhookJson(newIdx))
 
     newIdx
-
 
 bool barAllowed     = not requireConf or barstate.isconfirmed
 bool dateMatch      = (istYmd == activeYmd)
@@ -1254,7 +1359,6 @@ if enableMatch and liveDateMatch and inSessionWin and barAllowed
                     liveLastStoredIdx  := f_storeLiveSignal(strikeDisp, pairCode, true, cLtpVal, pLtpVal, niftyLtp)
                     liveNewSignalAdded := true
 
-
 // Row-wise webhook dispatch: always uses the independent live-session pipeline.
 int totalLiveStoredRows = array.size(liveSigStrikeDisp)
 if enableWebhook and liveNewSignalAdded and barAllowed and totalLiveStoredRows > 0
@@ -1269,14 +1373,14 @@ alertcondition(liveNewSignalAdded and barAllowed, title="New Live Same-Time Row 
 // ─────────────────────────────────────────────────────────────
 // Reference Legend Table (Top Right) + 4 Signal Tables (12 cols)
 // ─────────────────────────────────────────────────────────────
-var table tblLegend = table.new(position.top_right,    3,  5,  bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tblLegend = table.new(position.top_right,    3,  6,  bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl1      = table.new(position.bottom_left,  12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl2      = table.new(position.bottom_center,12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl3      = table.new(position.bottom_right, 12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl4      = table.new(position.middle_right, 12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 
 f_renderLegend(table tbl, string tSize, int validCnt, int invalidCnt, int totalCnt) =>
-    table.clear(tbl, 0, 0, 2, 4)
+    table.clear(tbl, 0, 0, 2, 5)
     if showLegendTbl
         table.cell(tbl, 0, 0, "Ref",       text_color=color.white,  bgcolor=color.black,    text_size=tSize)
         table.cell(tbl, 1, 0, "Rule",      text_color=color.white,  bgcolor=color.black,    text_size=tSize)
@@ -1298,6 +1402,11 @@ f_renderLegend(table tbl, string tSize, int validCnt, int invalidCnt, int totalC
         table.cell(tbl, 0, 4, "i",         text_color=color.yellow, bgcolor=color.black,    text_size=tSize, text_halign=text.align_center)
         table.cell(tbl, 1, 4, filtTxt,     text_color=color.yellow, bgcolor=color.black,    text_size=tSize, text_halign=text.align_left)
         table.cell(tbl, 2, 4, "Calc XM",   text_color=color.silver, bgcolor=color.black,    text_size=tSize, text_halign=text.align_right)
+
+        color expCol = expiryOk ? color.lime : color.orange
+        table.cell(tbl, 0, 5, "E",              text_color=expCol,       bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 5, activeExpiryCode, text_color=color.white,  bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 5, expiryOk ? "OK" : "CHK", text_color=expCol, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
 
 f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, string tSize, string hdrMeta) =>
     table.clear(tbl, 0, 0, 11, 25)
@@ -1402,7 +1511,7 @@ f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, string tSize, s
 if barstate.islast
     string tSize   = f_txtSize(tblSizeOpt)
     string modeTag = useCustomDate ? " [ADV]" : (isWeekendAuto ? " [LAST MKT]" : " [TODAY]")
-    string hdrMeta = na(curSessionYmd) ? "" : " " + str.tostring(curSessionYmd) + modeTag
+    string hdrMeta = na(curSessionYmd) ? "" : " " + str.tostring(curSessionYmd) + modeTag + " E:" + activeExpiryCode
 
     int totalStored = math.min(array.size(sigStrikeDisp), maxSignals)
     int validCnt    = 0
