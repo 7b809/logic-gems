@@ -169,6 +169,20 @@ f_resolveExpiryByCutoff(int refYmd, string mapCsv, bool useMap, string overrideC
             string st = "PAST_LAST_CUTOFF_FALLBACK" + (hadBad ? "|BAD_FMT" : "") + (hadDupes ? "|DUPES" : "")
             [array.get(codes, n - 1), st, false]
 
+// Resolve the calendar date from the selected YYMMDD code.
+// Manual mode has no date input, so do not infer a calendar date.
+f_expiryDateFromCode(string mapCsv, bool useMap, string expiryCode) =>
+    string result = useMap ? "NOT IN MAP" : "MANUAL OVERRIDE"
+    if useMap
+        string[] pairs = str.split(mapCsv, ",")
+        if array.size(pairs) > 0
+            for i = 0 to array.size(pairs) - 1
+                string[] kv = str.split(str.trim(array.get(pairs, i)), ":")
+                if array.size(kv) == 2 and str.trim(array.get(kv, 1)) == expiryCode
+                    result := str.trim(array.get(kv, 0))
+                    break
+    result
+
 f_numText(float v) =>
     na(v) ? "—" : str.tostring(v, format.mintick)
 
@@ -667,6 +681,7 @@ var string   curLiveSessionIso  = ""
 var int[]    liveSigBarTimes    = array.new_int()
 var string[] liveSigStrikeDisp  = array.new_string()
 var string[] liveSigCalcStrike  = array.new_string()
+var string[] liveSigCalcOptionTicker = array.new_string()
 var float[]  liveSigCalcPrice   = array.new_float()
 var string[] liveSigCalcStInfo  = array.new_string()
 var string[] liveSigPairs       = array.new_string()
@@ -692,6 +707,7 @@ if na(curLiveSessionYmd) or autoMarketYmd != curLiveSessionYmd
     array.clear(liveSigBarTimes)
     array.clear(liveSigStrikeDisp)
     array.clear(liveSigCalcStrike)
+    array.clear(liveSigCalcOptionTicker)
     array.clear(liveSigCalcPrice)
     array.clear(liveSigCalcStInfo)
     array.clear(liveSigPairs)
@@ -969,6 +985,7 @@ f_liveSingleRowWebhookJson(int idx) =>
     string p1Key       = f_p1FieldName(curLiveSessionYmd)
     string stkDisp     = array.get(liveSigStrikeDisp, idx)
     string calcStk     = array.get(liveSigCalcStrike, idx)
+    string calcOptionTicker = array.get(liveSigCalcOptionTicker, idx)
     float  calcPrice   = array.get(liveSigCalcPrice, idx)
     string pairCode    = array.get(liveSigPairs, idx)
     bool   isCross     = array.get(liveSigCrossStk, idx)
@@ -996,6 +1013,7 @@ f_liveSingleRowWebhookJson(int idx) =>
      '},"row":{"index":' + str.tostring(idx + 1) +
      ',"' + p1Key + '":' + f_jsonStrOrNull(stkDisp) +
      ',"calc_strike":' + f_jsonStrOrNull(calcStk) +
+     ',"calc_option_ticker":' + f_jsonStrOrNull(calcOptionTicker) +
      ',"calc_price_s1":' + f_jsonNum(calcPrice) +
      ',"pair":' + f_jsonStrOrNull(pairCode) +
      ',"pair_tag":' + pairTagJson +
@@ -1012,6 +1030,8 @@ f_storeLiveSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, 
     string fmtIst = showSecTime ? "HH:mm:ss" : "HH:mm"
     [sIdx, isCe, isFallback, sigTs, sigOhlc] = f_resolveCalcLeg(spotLtp, pairCode, calcStepOpt)
     string calcInfo = sIdx >= 0 ? (isFallback ? "~" : "") + (not na(sigTs) ? str.format_time(sigTs, fmtIst, IST_TZ) + " | " : "— | ") + sigOhlc : "—"
+    int    calcOptionStrike = sIdx >= 0 ? 25000 + sIdx * strikeStep : na
+    string calcOptionTicker = sIdx >= 0 ? "NSE:NIFTY" + liveExpiryCode + (isCe ? "C" : "P") + str.tostring(calcOptionStrike) : ""
     float  calcPriceS1 = sIdx >= 0 ? f_calcClassicS1(sigOhlc) : float(na)
 
     string xmType  = "—"
@@ -1049,6 +1069,7 @@ f_storeLiveSignal(string strikeDisp, string pairCode, bool isCross, float cLtp, 
     array.push(liveSigBarTimes,   time)
     array.push(liveSigStrikeDisp, strikeDisp)
     array.push(liveSigCalcStrike, f_calcStrikeLabel(spotLtp, pairCode, calcStepOpt))
+    array.push(liveSigCalcOptionTicker, calcOptionTicker)
     array.push(liveSigCalcPrice,  calcPriceS1)
     array.push(liveSigCalcStInfo, calcInfo)
     array.push(liveSigPairs,      pairCode)
@@ -1373,40 +1394,50 @@ alertcondition(liveNewSignalAdded and barAllowed, title="New Live Same-Time Row 
 // ─────────────────────────────────────────────────────────────
 // Reference Legend Table (Top Right) + 4 Signal Tables (12 cols)
 // ─────────────────────────────────────────────────────────────
-var table tblLegend = table.new(position.top_right,    3,  6,  bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
+var table tblLegend = table.new(position.top_right,    3,  8,  bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl1      = table.new(position.bottom_left,  12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl2      = table.new(position.bottom_center,12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl3      = table.new(position.bottom_right, 12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 var table tbl4      = table.new(position.middle_right, 12, 26, bgcolor=color.black, frame_width=1, frame_color=color.gray, border_width=1, border_color=color.gray)
 
 f_renderLegend(table tbl, string tSize, int validCnt, int invalidCnt, int totalCnt) =>
-    table.clear(tbl, 0, 0, 2, 5)
+    table.clear(tbl, 0, 0, 2, 7)
     if showLegendTbl
-        table.cell(tbl, 0, 0, "Ref",       text_color=color.white,  bgcolor=color.black,    text_size=tSize)
-        table.cell(tbl, 1, 0, "Rule",      text_color=color.white,  bgcolor=color.black,    text_size=tSize)
-        table.cell(tbl, 2, 0, "Count",     text_color=color.white,  bgcolor=color.black,    text_size=tSize)
+        table.cell(tbl, 0, 0, "Ref", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 1, 0, "Rule", text_color=color.white, bgcolor=color.black, text_size=tSize)
+        table.cell(tbl, 2, 0, "Count", text_color=color.white, bgcolor=color.black, text_size=tSize)
 
-        table.cell(tbl, 0, 1, "■",         text_color=color.lime,   bgcolor=validRowBg,     text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 0, 1, "■", text_color=color.lime, bgcolor=validRowBg, text_size=tSize, text_halign=text.align_center)
         table.cell(tbl, 1, 1, "VALID (" + validRuleOpt + ")", text_color=color.lime, bgcolor=validRowBg, text_size=tSize, text_halign=text.align_left)
         table.cell(tbl, 2, 1, str.tostring(validCnt), text_color=color.white, bgcolor=validRowBg, text_size=tSize, text_halign=text.align_right)
 
-        table.cell(tbl, 0, 2, "■",         text_color=color.red,    bgcolor=invalidRowBg,   text_size=tSize, text_halign=text.align_center)
-        table.cell(tbl, 1, 2, "NOT VALID", text_color=color.red,  bgcolor=invalidRowBg,   text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 0, 2, "■", text_color=color.red, bgcolor=invalidRowBg, text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 2, "NOT VALID", text_color=color.red, bgcolor=invalidRowBg, text_size=tSize, text_halign=text.align_left)
         table.cell(tbl, 2, 2, str.tostring(invalidCnt), text_color=color.white, bgcolor=invalidRowBg, text_size=tSize, text_halign=text.align_right)
 
-        table.cell(tbl, 0, 3, "Σ",         text_color=color.aqua,   bgcolor=color.black,    text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 0, 3, "Σ", text_color=color.aqua, bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
         table.cell(tbl, 1, 3, "Total Stored", text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
         table.cell(tbl, 2, 3, str.tostring(totalCnt), text_color=color.aqua, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
 
         string filtTxt = hideInvalid ? "FILTER: VALID ONLY" : "FILTER: ALL ROWS"
-        table.cell(tbl, 0, 4, "i",         text_color=color.yellow, bgcolor=color.black,    text_size=tSize, text_halign=text.align_center)
-        table.cell(tbl, 1, 4, filtTxt,     text_color=color.yellow, bgcolor=color.black,    text_size=tSize, text_halign=text.align_left)
-        table.cell(tbl, 2, 4, "Calc XM",   text_color=color.silver, bgcolor=color.black,    text_size=tSize, text_halign=text.align_right)
+        table.cell(tbl, 0, 4, "i", text_color=color.yellow, bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 4, filtTxt, text_color=color.yellow, bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 4, "Calc XM", text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
 
+        string selectedExpiryDate = f_expiryDateFromCode(expiryMapCsv, autoExpiryMap, activeExpiryCode)
         color expCol = expiryOk ? color.lime : color.orange
-        table.cell(tbl, 0, 5, "E",              text_color=expCol,       bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
-        table.cell(tbl, 1, 5, activeExpiryCode, text_color=color.white,  bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
-        table.cell(tbl, 2, 5, expiryOk ? "OK" : "CHK", text_color=expCol, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
+
+        table.cell(tbl, 0, 5, "D", text_color=expCol, bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 5, "Selected Expiry", text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 5, selectedExpiryDate, text_color=expCol, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
+
+        table.cell(tbl, 0, 6, "E", text_color=expCol, bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 6, "Selected Expiry Code", text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 6, activeExpiryCode, text_color=color.white, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
+
+        table.cell(tbl, 0, 7, "S", text_color=expCol, bgcolor=color.black, text_size=tSize, text_halign=text.align_center)
+        table.cell(tbl, 1, 7, "Expiry Status", text_color=color.silver, bgcolor=color.black, text_size=tSize, text_halign=text.align_left)
+        table.cell(tbl, 2, 7, expiryDiag, text_color=expCol, bgcolor=color.black, text_size=tSize, text_halign=text.align_right)
 
 f_renderChunk(table tbl, int chunkIdx, int startIdx, int endIdx, string tSize, string hdrMeta) =>
     table.clear(tbl, 0, 0, 11, 25)
